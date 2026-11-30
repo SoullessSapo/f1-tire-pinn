@@ -12,6 +12,7 @@ from job import loss_labels
 from session import ROOT, ss
 from ui import TRUTH, empty, fmt_seconds, kpi, plot
 
+VIEW = "Ver resultados"
 SHORT = {"PINN": "PINN", "Linear (classic)": "Lineal", "LSTM (black box)": "LSTM"}
 
 
@@ -29,6 +30,7 @@ def _open(run: dict) -> None:
     except Exception as exc:  # an old or partly written folder must not break the tab
         ss.history_error = (f"No se pudo abrir el entrenamiento #{run['number']}: "
                             f"{type(exc).__name__}: {exc}")
+        ss.history_gen = ss.get("history_gen", 0) + 1  # untick its box
 
 
 def _label(run: dict) -> str:
@@ -47,8 +49,8 @@ def _table(runs: list[dict]) -> pd.DataFrame:
         else:
             mode = f"Stints al azar ({100 * r['test_fraction']:.0f} % prueba)"
         rows.append({
+            VIEW: _is_open(r["folder"]),
             "#": r["number"],
-            "Abierto": "✅" if _is_open(r["folder"]) else "",
             "Fecha": r["saved_at"],
             "Datos": r["data"],
             "Evaluación": mode,
@@ -72,28 +74,37 @@ def render() -> None:
                    "sus modelos siguen disponibles en **🗄️ Archivo** → pestaña **Modelos guardados**.")
         return
 
-    st.write(f"**{len(runs)} entrenamientos guardados.** Haz click en una fila para abrirlo: "
-             "sus resultados pasan a **📈 Resultados**, **🔎 Carrera a carrera** y **🏁 Estrategia**.")
-    # The key changes when a run is added, so a selection never lands on a shifted row.
-    event = st.dataframe(
-        _table(runs).style.format(precision=3, na_rep="—"), width="stretch", hide_index=True,
-        key=f"history_table_{len(runs)}", on_select="rerun", selection_mode="single-row",
-        column_config={"Stints": st.column_config.TextColumn(
-            "Stints", help="Entrenamiento / prueba")},
+    st.write(f"**{len(runs)} entrenamientos guardados.** Marca la casilla **👉 Ver resultados** "
+             "de uno para abrirlo: sus resultados pasan a **📈 Resultados**, **🔎 Carrera a "
+             "carrera** y **🏁 Estrategia**.")
+    table = _table(runs)
+    rmse = [c for c in table.columns if c.startswith("RMSE")]
+    # A new key whenever the open run or the list changes: the boxes then show
+    # exactly which run is open, whatever was clicked before.
+    opened = next((r["number"] for r in runs if _is_open(r["folder"])), 0)
+    key = f"history_editor_{len(runs)}_{opened}_{ss.get('history_gen', 0)}"
+    edited = st.data_editor(
+        table, width="stretch", hide_index=True, key=key,
+        disabled=[c for c in table.columns if c != VIEW],
+        column_config={
+            VIEW: st.column_config.CheckboxColumn(
+                "👉 Ver resultados", width="medium",
+                help="Marca la casilla para abrir este entrenamiento en 📈 Resultados, "
+                     "🔎 Carrera a carrera y 🏁 Estrategia. La marcada es la que se está viendo."),
+            "Stints": st.column_config.TextColumn("Stints", help="Entrenamiento / prueba"),
+            **{c: st.column_config.NumberColumn(c, format="%.3f") for c in rmse},
+        },
     )
-    picked = [runs[i] for i in event.selection.rows if i < len(runs)]
-    if picked:
-        run = picked[0]
-        # Open on a new click only: a selection left in the table must not replace a
-        # training that finished afterwards.
-        if ss.get("history_picked") != str(run["folder"]):
-            ss.history_picked = str(run["folder"])
-            if not _is_open(run["folder"]):
-                _open(run)
-                st.rerun()  # redraw the table with its «● abierto» mark
-    else:
-        ss.history_picked = None
-        run = next((r for r in runs if _is_open(r["folder"])), runs[0])
+    ticked = [i for i, (was, now) in enumerate(zip(table[VIEW], edited[VIEW], strict=True))
+              if now and not was]
+    if ticked:
+        _open(runs[ticked[0]])
+        st.rerun()  # redraw with only that box marked
+    elif not edited[VIEW].equals(table[VIEW]):
+        # The open run's box was unticked: a run stays open until another is chosen.
+        ss.history_gen = ss.get("history_gen", 0) + 1
+        st.rerun()
+    run = next((r for r in runs if _is_open(r["folder"])), runs[0])
     folder = run["folder"]
 
     st.divider()
