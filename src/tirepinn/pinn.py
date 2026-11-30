@@ -78,6 +78,27 @@ from .physics import (
     wear_rate,
 )
 
+
+def compute_device() -> tuple[str, str]:
+    """Where the network trains: ("gpu" | "cpu", a line saying so and, for CPU, why).
+
+    DeepXDE moves everything to the GPU on its own when PyTorch sees CUDA, and
+    silently stays on the CPU otherwise. CUDA means an NVIDIA card: integrated
+    graphics are never used. The usual reason for the CPU on a machine with an
+    NVIDIA card is a CPU-only PyTorch build (the "+cpu" in its version).
+    """
+    if torch.cuda.is_available():
+        return "gpu", f"GPU {torch.cuda.get_device_name(0)} (CUDA {torch.version.cuda})"
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return "gpu", "GPU de Apple (MPS)"
+    if torch.version.cuda is None:
+        why = f"PyTorch {torch.__version__} está instalado sin soporte de CUDA"
+    else:
+        why = (f"PyTorch tiene CUDA {torch.version.cuda} pero no encuentra ninguna GPU NVIDIA "
+               "(si el equipo tiene una, revisa su controlador)")
+    return "cpu", f"CPU: {why}"
+
+
 # Re-exported for convenience: the canonical order of the physical parameters.
 LEARNABLE = LEARNABLE_PARAMS
 

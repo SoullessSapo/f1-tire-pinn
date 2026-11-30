@@ -11,6 +11,8 @@ from job import Job, Settings, loss_labels
 from session import busy, ss, start
 from ui import TRUTH, empty, fmt_seconds, kpi, plot
 
+from tirepinn.pinn import compute_device
+
 
 def render(settings: Settings) -> None:
     # Stopping is done from the status bar at the top, visible from every tab.
@@ -24,6 +26,13 @@ def render(settings: Settings) -> None:
         + ("con líneas base" if settings.train_baselines else "sin líneas base")
         + f" · cada entrenamiento se guarda en su propia carpeta dentro de `{settings.out_dir}`"
     )
+    kind, device = compute_device()
+    if kind == "gpu":
+        st.caption(f"⚡ Calcula en la {device}.")
+    else:
+        st.caption(f"🖥️ Calcula en la {device}. Si tienes una tarjeta NVIDIA, instala PyTorch "
+                   "con CUDA (README, «Instalación») para entrenar varias veces más rápido. La "
+                   "gráfica integrada no se puede usar.")
     with st.expander("Configuración completa que se usará"):
         try:
             st.json(asdict(settings.to_config()), expanded=False)

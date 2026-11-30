@@ -159,6 +159,21 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 ```
 
+That PyTorch is the CPU-only build, and training runs on the processor. With
+an **NVIDIA graphics card**, install the CUDA build instead (pick the command
+for your system at https://pytorch.org/get-started/locally/; for example):
+
+```bash
+pip uninstall -y torch
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+The last line must print `True`. DeepXDE then trains on the GPU by itself;
+the *Entrenamiento* tab and `run_train.py` say which device is in use.
+Integrated graphics (Intel, AMD) are never used: without CUDA everything runs
+on the CPU.
+
 DeepXDE needs to know its backend:
 
 ```bash

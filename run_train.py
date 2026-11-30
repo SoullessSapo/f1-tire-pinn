@@ -155,7 +155,10 @@ def load_data(cfg: Config, args: argparse.Namespace, progress=None):
 
 def train_models(cfg: Config, args: argparse.Namespace, train, out: Path) -> dict:
     """Train the PINN and, unless disabled, fit the two baselines."""
+    from tirepinn.pinn import compute_device
+
     print("[1/4] Training the PINN ...")
+    print(f"      device: {compute_device()[1]}")
     t0 = time.perf_counter()
     pinn = TirePINN(cfg)
     pinn.build(train)
