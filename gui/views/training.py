@@ -50,14 +50,26 @@ def render(settings: Settings) -> None:
         first = sum(job.loss_terms[0]) if job.loss_terms else None
         history = [float(np.log10(sum(t))) for t in job.loss_terms[: len(job.loss_steps)]]
         kpi(k[2], "Pérdida total", f"{total:.3e}" if total else "—",
-            f"÷{first / total:,.0f} desde el inicio" if total and first else None,
+            # With a single record there is nothing to compare it with yet.
+            f"÷{first / total:,.0f} desde el inicio"
+            if total and first and len(job.loss_terms) > 1 else None,
             delta_color="normal", delta_arrow="down",
             chart_data=history if len(history) > 1 else None, chart_type="line")
-        kpi(k[3], "Tiempo", fmt_seconds(job.elapsed))
+        pace = job.pace() if job.running else None
+        kpi(k[3], "Tiempo", fmt_seconds(job.elapsed),
+            f"{pace[0]:.1f} it/s · quedan ≈ {fmt_seconds(pace[1])}" if pace else None,
+            delta_color="off", delta_arrow="off",
+            help="Velocidad desde que empezó la PINN y lo que falta a ese ritmo. L-BFGS hace "
+                 "varias evaluaciones por iteración: el tiempo restante es una cota inferior.")
 
         # The worker appends to these lists one after another; read a common prefix.
         n = min(len(job.loss_steps), len(job.loss_terms), len(job.param_trace), len(job.loss_phases))
         steps, terms = job.loss_steps[:n], job.loss_terms[:n]
+        if terms and job.running and job.lbfgs_start is None:
+            every = s.display_every
+            st.caption(f"La pérdida se anota cada {every:,} iteraciones (barra lateral, "
+                       f"«Avanzado»): próximo punto en la iteración "
+                       f"{(job.adam_iteration // every + 1) * every:,}.")
         if terms:
             phases = job.loss_phases[:n]
             plot(st, charts.loss_curves(steps, terms, loss_labels(len(terms[0])), phases,

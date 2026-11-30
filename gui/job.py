@@ -71,7 +71,7 @@ class Settings:
     hidden_width: int = 64
     hidden_depth: int = 4
     activation: str = "tanh"
-    display_every: int = 250
+    display_every: int = 100
     num_domain: int = 4000
     w_data_delta: float | None = None  # None = the default for the source
     train_baselines: bool = True
@@ -351,6 +351,7 @@ class Job(threading.Thread):
 
         # live training traces
         self.iteration = 0  # DeepXDE's global step, Adam and L-BFGS together
+        self.train_started: float | None = None  # when the PINN's first iteration began
         self.total_iterations = settings.adam_iters + settings.lbfgs_iters
         self.lbfgs_start: int | None = None  # global step at which L-BFGS began
         self.loss_steps: list[int] = []
@@ -386,6 +387,17 @@ class Job(threading.Thread):
     def phase_step(self, step: int) -> int:
         """Iterations into the current phase, counting each phase from zero."""
         return step if self.lbfgs_start is None else step - self.lbfgs_start
+
+    def pace(self) -> tuple[float, float] | None:
+        """(iterations per second, seconds left) of the PINN, once it has a few behind it.
+
+        L-BFGS iterations cost a few function evaluations each, so the estimate
+        made during Adam is a lower bound.
+        """
+        if self.train_started is None or self.iteration < 10:
+            return None
+        rate = self.iteration / max(time.time() - self.train_started, 1e-9)
+        return rate, max(self.total_iterations - self.iteration, 0) / rate
 
     @property
     def adam_iteration(self) -> int:
@@ -535,6 +547,7 @@ class Job(threading.Thread):
         pinn.build(train)
         self.free_params = tuple(pinn._raw_vars)
         self._set_stage(f"Entrenando la PINN con Adam ({cfg.pinn.adam_iters:,} iteraciones; luego L-BFGS {cfg.pinn.lbfgs_iters:,})", 0.08)
+        self.train_started = time.time()
         pinn.train(out, callbacks=[_PINNProgress(self, pinn)])
         models = {"PINN": pinn}
 

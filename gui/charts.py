@@ -238,15 +238,20 @@ def loss_curves(steps, terms, labels, phases=None, lbfgs_planned: bool = False) 
             (labels[i], arr[idx, i], TERM_COLORS[i % len(TERM_COLORS)], 2)
             for i in range(arr.shape[1])
         ]
+        # A line needs two points: until then, show the points themselves.
+        mode = "lines" if len(idx) > 2 else "lines+markers"
         for name, y, color, width in series:
             fig.add_trace(
                 go.Scatter(x=x, y=y, name=name, legendgroup=name, showlegend=col == 1,
-                           line=dict(width=width, color=color)),
+                           mode=mode, line=dict(width=width, color=color),
+                           marker=dict(size=7, color=color)),
                 row=1, col=col,
             )
     if two and not lbfgs:
+        # In page coordinates: with a shared y axis, "x2/y2 domain" lands in panel 1.
+        lo, hi = fig.layout.xaxis2.domain
         fig.add_annotation(text="Empieza cuando termine Adam", showarrow=False,
-                           xref="x2 domain", yref="y2 domain", x=0.5, y=0.5,
+                           xref="paper", yref="paper", x=(lo + hi) / 2, y=0.5,
                            font=dict(color=OBSERVED))
         fig.update_xaxes(showticklabels=False, row=1, col=2)
     fig.update_yaxes(type="log", exponentformat="power")
@@ -281,7 +286,8 @@ def parameter_traces(trace, names, truth=None, phases=None) -> go.Figure:
             fig.add_trace(
                 go.Scatter(x=[steps[i] for i in idx], y=[trace[i][1][name] for i in idx],
                            name=label, legendgroup=label, showlegend=k == 0,
-                           line=dict(width=2, color=color)),
+                           mode="lines" if len(idx) > 2 else "lines+markers",
+                           line=dict(width=2, color=color), marker=dict(size=6, color=color)),
                 row=r, col=c,
             )
         if truth is not None and name in truth:

@@ -257,7 +257,11 @@ def render() -> Settings:
                  "ecuaciones, no la activación.",
         )
         s.num_domain = int(st.number_input("Puntos de colocación", 200, 50_000, 4000, 200))
-        s.display_every = int(st.number_input("Refrescar pérdida cada N iteraciones", 10, 5000, 250, 10))
+        s.display_every = int(st.number_input(
+            "Refrescar pérdida cada N iteraciones", 10, 5000, 100, 10,
+            help="Cada cuántas iteraciones se anota la pérdida y se dibuja un punto. Más bajo: "
+                 "curvas más finas desde el principio, a cambio de un poco de tiempo.",
+        ))
         default_w = 20.0 if source == "synthetic" else 5.0
         s.w_data_delta = float(st.number_input(
             "Peso del término de datos (ritmo)", 0.1, 500.0, default_w, 0.5,
