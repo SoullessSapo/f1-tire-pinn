@@ -271,6 +271,12 @@ offline and without an F1 TV account, whatever its settings.
   delete them. The sidebar also says which of the chosen races are already
   downloaded.
 - From the terminal: `PYTHONPATH=src python -m tirepinn.race_library` lists them.
+- To train **only on what is already on disk**, switch on *Solo carreras ya
+  descargadas* in the sidebar (command line: `--offline`). The race picker then
+  offers only the downloaded races of the season, FastF1 runs in offline mode
+  (no internet, no F1 TV account), and a race that is not on disk is skipped
+  instead of downloaded. Switched off, any race can be chosen and the missing
+  ones are downloaded, one after another, each saved before the next starts.
 - `cache/` sits at the project root wherever the program is started from. Set
   `TIREPINN_CACHE` to keep it elsewhere (another disk, or one cache shared by
   several copies of the project); copying the folder moves the library to

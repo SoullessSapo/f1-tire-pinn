@@ -258,6 +258,43 @@ def raw_sessions(root: Path) -> list[dict]:
     return rows
 
 
+def availability(root: Path, year: int, gp: str, session: str) -> str | None:
+    """"ready" (library), "raw" (only in FastF1's cache) or None (must be downloaded).
+
+    A raw session is matched by its event name, through any library entry of
+    the same weekend: "Hungary" finds FastF1's "Hungarian Grand Prix" folder
+    once some session of that weekend was processed under that name.
+    """
+    if find(root, year, gp, session) is not None:
+        return "ready"
+    names = {slug(gp)}
+    for _, meta in _summaries(root, year):
+        known = {slug(meta.get(k, "")) for k in ("gp", "event_name", "location")}
+        if slug(gp) in known and meta.get("event_name"):
+            names.add(slug(meta["event_name"]))
+    for row in raw_sessions(root):
+        if (row["year"] == int(year) and row["session"] == session.upper()
+                and slug(row["event_name"]) in names):
+            return "raw"
+    return None
+
+
+def downloaded_races(root: Path, year: int) -> list[str]:
+    """Names of the races of a season with any session on disk, one per weekend.
+
+    A weekend processed under the name it was asked for ("Hungary") is listed
+    by that name, not by FastF1's ("Hungarian Grand Prix").
+    """
+    names: dict[str, str] = {}  # event slug -> name to show
+    for row in entries(root):
+        if int(row["year"]) != int(year):
+            continue
+        key = slug(row.get("event_name") or row["gp"])
+        if row["status"] == "ready" or key not in names:
+            names[key] = row["gp"]
+    return sorted(names.values())
+
+
 def human_size(n_bytes: int) -> str:
     size = float(n_bytes)
     for unit in ("B", "KB", "MB", "GB"):

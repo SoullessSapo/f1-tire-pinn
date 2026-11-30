@@ -75,25 +75,54 @@ def _f1_account(sb) -> None:
                     st.rerun()
 
 
+def _downloaded_races(sb, year: int) -> tuple[str, ...]:
+    """The race picker limited to what is on disk for `year`."""
+    options = race_library.downloaded_races(race_library.cache_root(), year)
+    if not options:
+        sb.warning(f"No hay carreras de {year} descargadas. Cambia de temporada o desactiva "
+                   "«Solo carreras ya descargadas» para descargar alguna.")
+        return ()
+    # Drop what is not on disk before the widget is drawn: it only accepts its options.
+    ss.gps = [gp for gp in ss.gps if gp in options]
+    chosen = tuple(sb.multiselect(
+        f"Carreras descargadas de {year} ({len(options)})", options, key="gps",
+        help="Solo aparecen las carreras de esta temporada que ya están en disco.",
+    ))
+    sb.button("Elegir todas las descargadas", width="stretch",
+              on_click=lambda: ss.update(gps=list(options)))
+    return chosen
+
+
 def _library_status(sb, s: Settings) -> None:
     """Which chosen races are already on disk, and so load without downloading."""
     if not s.gps:
         return
     root = race_library.cache_root()
-    def on_disk(gp: str) -> bool:
-        if s.split_mode != "practice":
-            return race_library.find(root, s.year, gp, s.session) is not None
-        # Sprint weekends have FP1 only: one practice session is enough.
-        return (race_library.find(root, s.year, gp, "R") is not None
-                and any(race_library.find(root, s.year, gp, x) for x in s.practice_sessions))
 
-    have = [gp for gp in s.gps if on_disk(gp)]
-    new = [gp for gp in s.gps if gp not in have]
-    parts = []
-    if have:
-        parts.append("📚 **Ya descargadas** (cargan en segundos, sin cuenta): " + ", ".join(have))
-    if new:
-        parts.append("⬇️ **Se descargan la primera vez**: " + ", ".join(new))
+    def state(gp: str) -> str | None:
+        """The worst availability over the sessions this run needs."""
+        if s.split_mode != "practice":
+            return race_library.availability(root, s.year, gp, s.session)
+        race = race_library.availability(root, s.year, gp, "R")
+        # Sprint weekends have FP1 only: one practice session is enough.
+        practice = [race_library.availability(root, s.year, gp, x) for x in s.practice_sessions]
+        best = "ready" if "ready" in practice else "raw" if "raw" in practice else None
+        if race is None or best is None:
+            return None
+        return "ready" if race == best == "ready" else "raw"
+
+    groups: dict[str | None, list[str]] = {}
+    for gp in s.gps:
+        groups.setdefault(state(gp), []).append(gp)
+    missing = ("⏭ **No descargadas, se omiten**" if s.offline_only
+               else "⬇️ **Se descargan la primera vez**")
+    labels = {
+        "ready": "📚 **Ya descargadas** (cargan en segundos, sin cuenta)",
+        "raw": "📦 **Descargadas, sin procesar** (se procesan una vez, sin descargar)",
+        None: missing + (f" (sin la sesión {s.session})" if s.offline_only
+                         and s.split_mode != "practice" else ""),
+    }
+    parts = [f"{labels[k]}: {', '.join(v)}" for k, v in groups.items()]
     sb.caption("  \n".join(parts) + "  \nVer **🗄️ Archivo → Carreras descargadas**.")
 
 
@@ -107,7 +136,7 @@ def render() -> Settings:
     sb = st.sidebar.container(border=True)
     _step(sb, 1, "Datos", "qué carreras y cómo evaluar")
     for key, value in (("source", "synthetic"), ("year", 2023), ("gps", ["Monza"]),
-                       ("session_code", "R")):
+                       ("session_code", "R"), ("offline_only", False)):
         ss.setdefault(key, value)
     source = sb.radio(
         "Fuente", ["synthetic", "fastf1"], horizontal=True, key="source",
@@ -119,15 +148,26 @@ def render() -> Settings:
         s.n_stints = sb.number_input("Número de stints", 8, 400, key="stints", step=8)
         s.noise_delta_s = sb.number_input("Ruido en el tiempo de vuelta [s]", 0.0, 1.0, 0.06, 0.01)
     else:
-        _f1_account(sb)
+        s.offline_only = sb.toggle(
+            "Solo carreras ya descargadas", key="offline_only",
+            help="**Activado:** se entrena solo con lo que ya está en disco (🗄️ Archivo → "
+                 "Carreras descargadas). No se usa internet ni la cuenta de F1 TV, y una carrera "
+                 "que no esté descargada se omite.\n\n**Desactivado:** puedes elegir cualquier "
+                 "carrera; las que falten se descargan (requiere F1 TV).",
+        )
+        if not s.offline_only:
+            _f1_account(sb)
         s.year = int(sb.number_input("Temporada", 2018, 2030, key="year"))
-        # Races picked in the library may carry FastF1's own name ("Italian Grand Prix").
-        options = CIRCUITS + [gp for gp in ss.gps if gp not in CIRCUITS]
-        s.gps = tuple(sb.multiselect(
-            "Carreras", options, key="gps", accept_new_options=True,
-            help="Con varias carreras el contexto varía de verdad; con una sola, el modelo "
-                 "apenas ve algo más que el efecto del compuesto.",
-        ))
+        if s.offline_only:
+            s.gps = _downloaded_races(sb, s.year)
+        else:
+            # Races picked in the library may carry FastF1's own name ("Italian Grand Prix").
+            options = CIRCUITS + [gp for gp in ss.gps if gp not in CIRCUITS]
+            s.gps = tuple(sb.multiselect(
+                "Carreras", options, key="gps", accept_new_options=True,
+                help="Con varias carreras el contexto varía de verdad; con una sola, el modelo "
+                     "apenas ve algo más que el efecto del compuesto.",
+            ))
         s.split_mode = sb.radio(
             "Cómo evaluar", ["random", "race", "practice"],
             format_func=lambda m: {"random": "Stints al azar",

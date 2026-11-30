@@ -228,6 +228,12 @@ def status_bar() -> None:
             if failed and not job.error:
                 st.warning(f"No se pudo cargar: {', '.join(failed)}. Se continuó con las demás; "
                            "el motivo está en la tabla de abajo. Al volver a cargar se reintentan.")
+            skipped = [f"{r['Carrera']} {r['Sesión']}" for r in job.races
+                       if r["Estado"].startswith("⏭")]
+            if skipped and not job.error:
+                st.info(f"Omitidas por no estar descargadas (o haber quedado incompletas): "
+                        f"{', '.join(skipped)}. Para usarlas, "
+                        "desactiva «Solo carreras ya descargadas» y vuelve a cargar.")
             if job.races:
                 _race_table(job, expanded=False)
 

@@ -50,6 +50,12 @@ def parse_args() -> argparse.Namespace:
     )
     g.add_argument("--session", default="R")
     g.add_argument("--drivers", nargs="*", default=[], help="e.g. VER HAM LEC")
+    g.add_argument(
+        "--offline",
+        action="store_true",
+        help="use only races already downloaded (race library or FastF1 cache); "
+        "the others are skipped instead of downloaded",
+    )
 
     g = p.add_argument_group("training")
     g.add_argument("--adam", type=int, default=15000)
@@ -95,6 +101,7 @@ def build_config(args: argparse.Namespace) -> Config:
     cfg.data.gps = tuple(args.gp)
     cfg.data.session = args.session
     cfg.data.drivers = tuple(args.drivers)
+    cfg.data.offline_only = bool(getattr(args, "offline", False))
     # Temperature is not observable in real data: only the synthetic bench can
     # give the network a thermal reference.
     cfg.pinn.use_theta_proxy = args.source == "synthetic"

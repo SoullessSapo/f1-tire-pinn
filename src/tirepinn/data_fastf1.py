@@ -59,6 +59,10 @@ def _require_fastf1():
 # --------------------------------------------------------------------------
 # Following a long load
 # --------------------------------------------------------------------------
+class NotDownloaded(RuntimeError):
+    """The race is not on disk and `offline_only` forbids downloading it."""
+
+
 class LoadCancelled(Exception):
     """Raised by a progress hook to stop a load between two steps.
 
@@ -87,6 +91,9 @@ class LoadProgress:
 
     def race_failed(self, gp: str, session: str, error: str) -> None:
         pass
+
+    def race_skipped(self, gp: str, session: str, reason: str) -> None:
+        """Not on disk while only downloaded races may be used."""
 
 
 _SILENT = LoadProgress()
@@ -324,6 +331,22 @@ def load_session(cfg: DataConfig, progress: LoadProgress | None = None):
         fastf1.Cache.configure(cache_dir=str(root))
     else:  # deprecated since 3.9, warns on 3.10
         fastf1.Cache.enable_cache(str(root))
+    # Set every time, both ways: the setting is global to FastF1.
+    fastf1.Cache.offline_mode(cfg.offline_only)
+    if not cfg.offline_only:
+        return _load(fastf1, cfg, progress)
+    try:
+        return _load(fastf1, cfg, progress)
+    except Exception as exc:
+        raise NotDownloaded(
+            f"{cfg.year} {cfg.gp} {cfg.session} is not downloaded, and only downloaded races "
+            "may be used (offline mode)"
+        ) from exc
+    finally:
+        fastf1.Cache.offline_mode(False)
+
+
+def _load(fastf1, cfg: DataConfig, progress: LoadProgress | None):
     session = fastf1.get_session(cfg.year, cfg.gp, cfg.session)
     collected = _Warnings()
     forward = _ForwardFastF1(progress or _SILENT)
@@ -804,6 +827,9 @@ def build_one(
         data = build_dataset(cfg, phys, progress=progress)
     except LoadCancelled:
         raise
+    except NotDownloaded as exc:
+        progress.race_skipped(cfg.gp, cfg.session, str(exc))
+        raise
     except Exception as exc:
         progress.race_failed(cfg.gp, cfg.session, str(exc))
         raise
@@ -869,6 +895,11 @@ def build_multi_dataset(
                 part = build_dataset(race_cfg, phys, progress=progress)
             except LoadCancelled:
                 raise
+            except NotDownloaded as exc:
+                failures.append(f"{gp}: {exc}")
+                print(f"{label}: skipped, not downloaded")
+                progress.race_skipped(gp, cfg.session, str(exc))
+                continue
             except Exception as exc:
                 failures.append(f"{gp}: {exc}")
                 print(f"{label}: FAILED ({exc})")

@@ -52,6 +52,7 @@ class Settings:
     gps: tuple[str, ...] = ("Monza",)
     session: str = "R"
     drivers: tuple[str, ...] = ()
+    offline_only: bool = False  # only races already on disk, nothing downloaded
     aggregate_context: tuple[str, ...] = ("q_fric", "load")
     free_params: tuple[str, ...] = REAL_DATA_FREE_PARAMS
     min_stint_laps: int = 8
@@ -84,6 +85,7 @@ class Settings:
             "fastf1", self.year, self.gps, self.session, self.drivers, self.aggregate_context,
             # The held-out race is chosen after loading: "random" and "race" share the data.
             self.min_stint_laps, "practice" if self.practice_to_race else "races",
+            self.offline_only,
             self.practice_sessions, self.practice_fresh_only,
         )
 
@@ -107,6 +109,7 @@ class Settings:
             gp=list(self.gps) or ["Monza"],
             session=self.session,
             drivers=list(self.drivers),
+            offline=self.offline_only,
             adam=self.adam_iters,
             lbfgs=self.lbfgs_iters,
             lstm_epochs=self.lstm_epochs,
@@ -296,6 +299,10 @@ class _DataProgress(LoadProgress):
         state = "📚 de la biblioteca" if origin == "library" else "✅ descargada y guardada"
         self._finish(state, n_stints, seconds)
         self.job.log(f"{state}: {gp} {session} · {n_stints} stints · {seconds:.0f} s")
+
+    def race_skipped(self, gp, session, reason):
+        self._finish("⏭ no está descargada (o quedó incompleta): se omite", None, 0.0)
+        self.job.log(f"⏭ {gp} {session}: no está descargada, se omite (solo carreras descargadas)")
 
     def race_failed(self, gp, session, error):
         short = error.splitlines()[0][:160] if error else "error"

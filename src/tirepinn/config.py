@@ -212,6 +212,9 @@ class DataConfig:
     session: str = "R"
     drivers: tuple[str, ...] = ()
     cache_dir: str = "cache"
+    # Only races already on disk (race library or FastF1's cache): FastF1 runs
+    # offline and a race that would need downloading is skipped, not fetched.
+    offline_only: bool = False
     # Correction for everything that changes lap time with race lap and is not
     # the tire: fuel burn plus track evolution. Estimating it per race beats
     # assuming a constant, because the effect scales with lap length and with how
