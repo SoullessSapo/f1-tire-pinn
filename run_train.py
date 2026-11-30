@@ -123,8 +123,12 @@ def build_config(args: argparse.Namespace) -> Config:
     return cfg
 
 
-def load_data(cfg: Config, args: argparse.Namespace):
-    """Synthetic bench, one real race, or several real races combined."""
+def load_data(cfg: Config, args: argparse.Namespace, progress=None):
+    """Synthetic bench, one real race, or several real races combined.
+
+    `progress`, a `data_fastf1.LoadProgress`, follows a real-data load race by
+    race (the interface draws it).
+    """
     if cfg.data.source == "synthetic":
         from tirepinn import data_synthetic
 
@@ -132,9 +136,9 @@ def load_data(cfg: Config, args: argparse.Namespace):
     from tirepinn import data_fastf1
 
     if len(args.gp) == 1:
-        data = data_fastf1.build_dataset(cfg.data, cfg.physics)
+        data = data_fastf1.build_one(cfg.data, cfg.physics, progress)
     else:
-        data = data_fastf1.build_multi_dataset(cfg.data, cfg.physics, args.gp)
+        data = data_fastf1.build_multi_dataset(cfg.data, cfg.physics, args.gp, progress=progress)
 
     if args.aggregate_context:
         data = aggregate_context_by_race(data, args.aggregate_context)

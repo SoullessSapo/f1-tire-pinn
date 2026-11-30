@@ -25,6 +25,7 @@ import torch
 
 from tirepinn.baselines import LinearDegBaseline, LSTMBaseline
 from tirepinn.config import REAL_DATA_FREE_PARAMS, Config
+from tirepinn.data_fastf1 import LoadCancelled, LoadProgress
 from tirepinn.dataset import StintDataset, aggregate_context_by_race
 from tirepinn.evaluate import evaluate, format_report, parameter_recovery
 from tirepinn.physics import GROUND_TRUTH
@@ -202,6 +203,121 @@ class _PINNProgress(dde.callbacks.Callback):
         self.seen = len(history.steps)
 
 
+# FastF1's log lines, in the words the interface uses.
+_FASTF1_WORDS = (
+    ("Using cached data", "leyendo la caché de FastF1"),
+    ("Fetching season schedule", "pidiendo el calendario"),
+    ("session info", "pidiendo los datos de la sesión"),
+    ("driver list", "pidiendo la lista de pilotos"),
+    ("Fetching timing app data", "descargando los neumáticos de cada vuelta"),
+    ("Fetching timing data", "descargando los tiempos de vuelta"),
+    ("Parsing timing data", "leyendo los tiempos de vuelta"),
+    ("Processing timing data", "procesando los tiempos de vuelta"),
+    ("track status", "descargando el estado de la pista"),
+    ("session status", "descargando el estado de la sesión"),
+    ("race control", "descargando los mensajes de dirección de carrera"),
+    ("lap count", "descargando el contador de vueltas"),
+    ("Fetching car data", "descargando la telemetría de los coches (lo más lento)"),
+    ("Parsing car data", "leyendo la telemetría de los coches"),
+    ("Fetching position data", "descargando las posiciones GPS"),
+    ("Parsing position data", "leyendo las posiciones GPS"),
+    ("weather", "descargando el tiempo atmosférico"),
+    ("Finished loading", "descarga completa"),
+)
+
+
+class _LiveLog(io.TextIOBase):
+    """A stdout that hands each finished line to the job's log at once."""
+
+    def __init__(self, job: Job):
+        self.job = job
+        self.pending = ""
+
+    def write(self, text: str) -> int:
+        self.pending += text
+        *lines, self.pending = self.pending.split("\n")
+        for line in lines:
+            if line.strip():
+                self.job.log(line)
+        return len(text)
+
+    def flush(self) -> None:
+        if self.pending.strip():
+            self.job.log(self.pending)
+        self.pending = ""
+
+
+class _DataProgress(LoadProgress):
+    """Turns the loader's race-by-race reports into the job's bar, stage and table."""
+
+    def __init__(self, job: Job, plan: list[tuple[str, str]]):
+        """`plan`: every (race, session) to load, in the order the loader takes them."""
+        self.job = job
+        self.total = max(len(plan), 1)
+        self.done = 0
+        self.row: dict | None = None
+        self.started = time.time()
+        job.races = [{"Carrera": gp, "Sesión": session, "Estado": "🕓 en cola",
+                      "Stints": "—", "Tiempo": ""} for gp, session in plan]
+
+    def race_start(self, gp, session, index, total):
+        queued = [r for r in self.job.races if (r["Carrera"], r["Sesión"]) == (gp, session)
+                  and r["Estado"].startswith("🕓")]
+        if queued:
+            self.row = queued[0]
+        else:
+            self.row = {"Carrera": gp, "Sesión": session, "Stints": "—", "Tiempo": ""}
+            self.job.races.append(self.row)
+        self.row["Estado"] = "⏳ empezando"
+        self.started = time.time()
+        self._show(0.0, "empezando")
+
+    def step(self, key, fraction, **info):
+        if self.job.stop_requested.is_set():
+            raise LoadCancelled()
+        if key == "library":
+            text = "leída de la biblioteca, sin descargar"
+        elif key == "download":
+            text = "conectando con la F1 (FastF1)"
+        elif key == "fastf1":
+            detail = info.get("detail", "")
+            text = next((es for en, es in _FASTF1_WORDS if en.lower() in detail.lower()), None)
+            if text is None:
+                return
+        elif key == "telemetry":
+            text = f"procesando la telemetría: {info['driver']} ({info['k']}/{info['n']})"
+        elif key == "save":
+            text = "guardando en la biblioteca"
+        else:
+            text = key
+        self._show(fraction, text)
+
+    def race_done(self, gp, session, n_stints, origin, seconds):
+        state = "📚 de la biblioteca" if origin == "library" else "✅ descargada y guardada"
+        self._finish(state, n_stints, seconds)
+        self.job.log(f"{state}: {gp} {session} · {n_stints} stints · {seconds:.0f} s")
+
+    def race_failed(self, gp, session, error):
+        short = error.splitlines()[0][:160] if error else "error"
+        self._finish("❌ " + short, None, time.time() - self.started)
+        self.job.log(f"❌ {gp} {session} falló: {error}")
+
+    def _finish(self, state, n_stints, seconds):
+        self.done += 1
+        if self.row is not None:
+            self.row.update({"Estado": state, "Stints": "—" if n_stints is None else n_stints,
+                             "Tiempo": f"{seconds:.0f} s"})
+        self.job.data_progress = min(self.done / self.total, 1.0)
+
+    def _show(self, fraction, text):
+        job = self.job
+        job.data_progress = min((self.done + fraction) / self.total, 1.0)
+        if self.row is not None:
+            self.row["Estado"] = "⏳ " + text
+            where = f"{self.row['Carrera']} {self.row['Sesión']}"
+            job.stage = f"Datos {min(self.done + 1, self.total)}/{self.total} · {where}: {text}"
+
+
 class Job(threading.Thread):
     """One unit of background work: `kind` is "data" or "train"."""
 
@@ -229,6 +345,11 @@ class Job(threading.Thread):
         self.param_trace: list[tuple[int, dict]] = []
         self.lstm_loss: list[float] = []
         self.free_params: tuple[str, ...] = ()
+
+        # data loading, followed race by race (see _DataProgress)
+        self.loading_data = False
+        self.data_progress = 0.0
+        self.races: list[dict] = []
 
         self.data = None
         self.result: Result | None = None
@@ -278,11 +399,20 @@ class Job(threading.Thread):
             else:
                 self._train()
             self._set_stage("Detenido por el usuario" if self._stopped() else "Terminado", 1.0)
+        except LoadCancelled:
+            for row in self.races:
+                if row["Estado"].startswith("⏳"):
+                    row["Estado"] = "⏹ detenida (no se guardó)"
+            done = sum(r["Estado"].startswith(("✅", "📚")) for r in self.races)
+            self.stage = (f"Carga detenida: {done} de {len(self.races)} carreras terminadas, "
+                          "ya guardadas en la biblioteca")
+            self.log(self.stage)
         except Exception as exc:  # shown in the interface, not raised into the void
             self.error = f"{type(exc).__name__}: {exc}"
             self.log(traceback.format_exc())
             self.stage = "Error"
         finally:
+            self.loading_data = False
             self.finished = time.time()
 
     def _stopped(self) -> bool:
@@ -296,18 +426,29 @@ class Job(threading.Thread):
             self.data = self.cached_data[1]
             return self.data
 
-        what = "Generando datos sintéticos" if s.source == "synthetic" else (
-            f"Descargando y procesando FastF1 {s.year}: {', '.join(s.gps)} (puede tardar minutos)"
-        )
-        self._set_stage(what, 0.02)
         cfg = s.to_config()
-        buffer = io.StringIO()
-        with redirect_stdout(buffer):
-            if s.practice_to_race:
-                data = _practice_to_race_data(cfg, s)
-            else:
-                data = run_train.load_data(cfg, s.as_args())
-        self.log(buffer.getvalue())
+        progress = None
+        if s.source == "synthetic":
+            self._set_stage("Generando datos sintéticos", 0.02)
+        else:
+            gps = list(s.gps) or ["Monza"]
+            sessions = [*s.practice_sessions, "R"] if s.practice_to_race else [s.session]
+            self._set_stage(f"Cargando FastF1 {s.year}: {', '.join(gps)} "
+                            f"({len(gps) * len(sessions)} sesiones, una tras otra)", 0.02)
+            self.data_progress = 0.0
+            self.loading_data = True
+            # The loader's order: each practice session over every race, then the races.
+            progress = _DataProgress(self, [(gp, x) for x in sessions for gp in gps])
+        out = _LiveLog(self)
+        try:
+            with redirect_stdout(out):
+                if s.practice_to_race:
+                    data = _practice_to_race_data(cfg, s, progress)
+                else:
+                    data = run_train.load_data(cfg, s.as_args(), progress)
+        finally:
+            out.flush()
+            self.loading_data = False
         self.log(data.describe())
         self.data = data
         return data
@@ -430,7 +571,7 @@ def split_by_race(data: StintDataset, gps, test_gp: str) -> tuple[StintDataset, 
             StintDataset(test, data.source, dict(data.meta, split="test")))
 
 
-def _practice_to_race_data(cfg: Config, s: Settings) -> StintDataset:
+def _practice_to_race_data(cfg: Config, s: Settings, progress=None) -> StintDataset:
     """Practice stints plus race stints in one set, with the race ids in `meta`.
 
     Context aggregation runs on each half separately: pooling a race's practice
@@ -441,7 +582,7 @@ def _practice_to_race_data(cfg: Config, s: Settings) -> StintDataset:
 
     train, test = data_fastf1.build_practice_to_race(
         cfg.data, cfg.physics, s.gps, s.practice_sessions,
-        practice_fresh_only=s.practice_fresh_only,
+        practice_fresh_only=s.practice_fresh_only, progress=progress,
     )
     if s.aggregate_context:
         train = aggregate_context_by_race(train, s.aggregate_context)

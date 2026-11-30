@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import charts
+import pandas as pd
 import streamlit as st
 from job import Job
 from session import busy, harvest, ss
@@ -172,6 +173,21 @@ def header() -> None:
     )
 
 
+def _race_table(job: Job, expanded: bool) -> None:
+    """The load race by race: what each one is doing, or how it ended."""
+    # A copy, since the worker thread keeps writing; text, so "—" and counts mix.
+    rows = [{**r, "Stints": str(r["Stints"])} for r in job.races]
+    done = sum(not r["Estado"].startswith(("⏳", "🕓", "⏹")) for r in rows)
+    with st.expander(f"🏁 Carga por carrera · {done} de {len(rows)} terminadas",
+                     expanded=expanded):
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                     height=min(38 + 35 * len(rows), 330),
+                     column_config={"Estado": st.column_config.TextColumn(width="large")})
+        if job.running:
+            st.caption("Cada carrera se guarda en la biblioteca al terminar, antes de pasar a la "
+                       "siguiente: si paras o falla una, las terminadas no se pierden.")
+
+
 def status_bar() -> None:
     @st.fragment(run_every=1.0 if busy() else None)
     def _bar():
@@ -180,21 +196,39 @@ def status_bar() -> None:
             return
         if job.running:
             progress = job.progress
-            if job.kind == "train" and job.total_iterations and 0.08 <= progress < 0.80:
+            if job.loading_data:
+                progress = job.data_progress
+            elif job.kind == "train" and job.total_iterations and 0.08 <= progress < 0.80:
                 progress = 0.08 + 0.72 * min(job.iteration / job.total_iterations, 1.0)
             c1, c2 = st.columns([6, 1])
             c1.progress(progress, text=f"⏳ **{job.stage}** · {fmt_seconds(job.elapsed)}"
                         + (f" · {phase_counter(job)}" if job.iteration else ""))
-            if c2.button("⏹ Detener", width="stretch", disabled=job.kind != "train"):
+            stoppable = job.kind == "train" or job.loading_data
+            if c2.button("⏹ Detener", width="stretch", disabled=not stoppable,
+                         help="Al cargar datos: las carreras ya terminadas quedan guardadas."):
                 job.stop_requested.set()
-                job.log("Parada solicitada: se termina la fase actual y se evalúa lo entrenado")
+                job.log("Parada solicitada: se detiene la carga (las carreras terminadas quedan "
+                        "guardadas)" if job.loading_data else
+                        "Parada solicitada: se termina la fase actual y se evalúa lo entrenado")
+            if job.races:
+                _race_table(job, expanded=True)
         else:
             if not job.harvested:
                 harvest()
                 st.rerun(scope="app")
             if job.error:
                 st.error(f"La última tarea falló: {job.error}")
+            elif job.stage.startswith("Carga detenida"):
+                st.warning(f"⏹ {job.stage}. Vuelve a pulsar **Cargar datos** para seguir: las "
+                           "terminadas se leen de la biblioteca y se continúa por la siguiente.")
             else:
                 st.success(f"✅ {job.stage} en {fmt_seconds(job.elapsed)}")
+            failed = [f"{r['Carrera']} {r['Sesión']}" for r in job.races
+                      if r["Estado"].startswith("❌")]
+            if failed and not job.error:
+                st.warning(f"No se pudo cargar: {', '.join(failed)}. Se continuó con las demás; "
+                           "el motivo está en la tabla de abajo. Al volver a cargar se reintentan.")
+            if job.races:
+                _race_table(job, expanded=False)
 
     _bar()
