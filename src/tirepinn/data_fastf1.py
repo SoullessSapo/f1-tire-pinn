@@ -480,6 +480,12 @@ def race_laps(
     root = race_library.cache_root(cfg.cache_dir)
     path = None if force else race_library.find(root, cfg.year, cfg.gp, cfg.session)
     record = race_library.load(path) if path is not None else None
+    if record is not None and race_library.is_empty(record.summary()):
+        # Saved by an earlier version from a download that never arrived:
+        # worthless, so it is fetched again (or skipped when offline).
+        print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: the saved entry has no "
+              "telemetry, ignoring it")
+        record = None
     if record is not None:
         progress.step("library", 1.0)
         print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: read from "
@@ -487,7 +493,12 @@ def race_laps(
         return record
     progress.step("download", 0.0)
     try:
-        record = extract_race_laps(cfg, load_session(cfg, progress, force), progress)
+        session = load_session(cfg, progress, force)
+        _check_complete(cfg, session, root)
+        record = extract_race_laps(cfg, session, progress)
+        if race_library.is_empty(record.summary()):
+            raise RuntimeError(f"{cfg.year} {cfg.gp} {cfg.session}: FastF1 returned no lap "
+                               "with telemetry; nothing to save")
     except (LoadCancelled, NotDownloaded, UnknownRace):
         raise  # stopped, offline, or a misspelt name: nothing went wrong with the race
     except Exception as exc:
@@ -500,6 +511,30 @@ def race_laps(
     print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: saved to {saved.relative_to(root)}, "
           "later trainings reuse it")
     return record
+
+
+def _check_complete(cfg: DataConfig, session, root) -> None:
+    """Refuse a session FastF1 could not fully download.
+
+    FastF1 does not fail when a feed is missing (offline, no F1 TV account,
+    connection lost): it warns and returns a session without tires, telemetry
+    or positions, which would be processed into an empty entry and saved as if
+    it were complete. The feeds it actually has are the files in its cache.
+    """
+    raw = str(getattr(session, "api_path", "") or "").removeprefix("/static/")
+    folder = root / raw if raw else None
+    if folder is None or not folder.is_dir() or not any(folder.glob("*.ff1pkl")):
+        return  # no cache folder to judge by (not a regular FastF1 session)
+    missing = [f for f in race_library.CORE_FEEDS if not (folder / f"{f}.ff1pkl").exists()]
+    if not missing:
+        return
+    what = ", ".join(missing)
+    if cfg.offline_only:
+        raise NotDownloaded(f"{cfg.year} {cfg.gp} {cfg.session} is only partly downloaded "
+                            f"(missing: {what}), and only downloaded races may be used")
+    raise RuntimeError(f"Incomplete download of {cfg.year} {cfg.gp} {cfg.session}: FastF1 got no "
+                       f"{what}. Usual cause: no F1 TV account signed in, or the connection "
+                       "dropped. Sign in and use «Terminar de descargar».")
 
 
 def extract_race_laps(

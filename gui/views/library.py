@@ -34,6 +34,8 @@ def _state(r: dict) -> str:
         return "⚠️ Incompleta: faltan " + ", ".join(FEEDS.get(f, f) for f in r.get("missing", []))
     if r["status"] == "raw":
         return "📦 Descargada, sin procesar"
+    if race_library.is_empty(r):
+        return "⚠️ Vacía: se guardó sin telemetría (descarga incompleta)"
     cov = race_library.coverage(r)
     if cov is not None and cov < race_library.MIN_TELEMETRY_COVERAGE:
         return f"⚠️ Lista, pero con telemetría en solo el {cov:.0%} de las vueltas"
@@ -84,7 +86,7 @@ def _delete(rows: list[dict]) -> None:
 
 def _to_finish(rows: list[dict]) -> list[dict]:
     """Downloads that did not end: what is there is kept, the rest is fetched."""
-    return [r for r in rows if r["status"] != "ready"]
+    return [r for r in rows if r["status"] != "ready" or race_library.is_empty(r)]
 
 
 def _to_redo(rows: list[dict]) -> list[dict]:

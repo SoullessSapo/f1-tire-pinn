@@ -56,6 +56,10 @@ REQUIRED_FEEDS = (
     "track_status_data",      # flags (only green-flag laps are kept)
     "weather_data",           # track temperature
 )
+# Without these no lap can be used at all: laps and stints, tires, speed, GPS and
+# flags. A session missing any of them was not really downloaded (FastF1 only
+# warns and carries on, e.g. offline or without an F1 TV account).
+CORE_FEEDS = REQUIRED_FEEDS[:5]
 # Below this share of clean laps with telemetry an entry is flagged as incomplete.
 MIN_TELEMETRY_COVERAGE = 0.8
 
@@ -266,9 +270,16 @@ def entries(root: Path) -> list[dict]:
     return sorted(rows, key=lambda r: (-int(r["year"]), r.get("date", ""), r["session"]))
 
 
+def is_empty(meta: dict) -> bool:
+    """A processed entry without a single lap of telemetry: a download that never was."""
+    return meta.get("laps", 0) == 0
+
+
 def has_problem(row: dict) -> bool:
-    """Incomplete, failed, or processed with too little telemetry: worth a redo."""
+    """Incomplete, failed, empty, or with too little telemetry: worth a redo."""
     if row["status"] in ("incomplete", "failed") or row.get("error"):
+        return True
+    if row["status"] == "ready" and is_empty(row):
         return True
     cov = coverage(row) if row["status"] == "ready" else None
     return cov is not None and cov < MIN_TELEMETRY_COVERAGE
