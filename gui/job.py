@@ -288,7 +288,8 @@ class _DataProgress(LoadProgress):
             if text is None:
                 return
         elif key == "telemetry":
-            text = f"procesando la telemetría: {info['driver']} ({info['k']}/{info['n']})"
+            text = (f"procesando la telemetría: {info['k']}/{info['n']} pilotos listos "
+                    f"({info['driver']})")
         elif key == "save":
             text = "guardando en la biblioteca"
         else:

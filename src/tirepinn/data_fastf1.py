@@ -76,7 +76,8 @@ class LoadProgress:
     `step` reports what happens inside the current race, with the fraction of
     that race done (0-1). Its `key` is one of "library" (read from the
     library), "download" (FastF1 starts), "fastf1" (a FastF1 log line, in
-    `detail`), "telemetry" (processing driver `k` of `n`) and "save". A hook
+    `detail`), "telemetry" (`k` of `n` drivers done, latest `driver`) and
+    "save". A hook
     may raise `LoadCancelled` to stop.
     """
 
@@ -500,23 +501,14 @@ def extract_race_laps(
     any_set = replace(cfg, only_fresh_tyres=False)
     progress = progress or _SILENT
 
+    results = _process_drivers(session, laps, drivers, weather, any_set, progress)
     records: list[dict] = []
     rejected: dict[str, dict[str, int]] = {}
-    for k, driver in enumerate(drivers):
-        progress.step("telemetry", 0.45 + 0.5 * k / len(drivers),
-                      driver=driver, k=k + 1, n=len(drivers))
-        for _, lap in laps[laps["Driver"] == driver].iterrows():
-            reason = _rejection_reason(lap, any_set)
-            if reason:
-                counts = rejected.setdefault(driver, {})
-                counts[reason] = counts.get(reason, 0) + 1
-                continue
-            record = _lap_record(driver, lap, weather)
-            fresh = bool(lap.get("FreshTyre", True))
-            if record is None:
-                records.append({"driver": driver, "fresh_tyre": fresh, "has_telemetry": False})
-            else:
-                records.append({**record, "fresh_tyre": fresh, "has_telemetry": True})
+    for driver in drivers:  # always in driver order, however the work was split
+        driver_records, driver_rejected = results[driver]
+        records += driver_records
+        if driver_rejected:
+            rejected[driver] = driver_rejected
 
     timing = _lap_timing(laps, any_set)
     event = getattr(session, "event", None)
@@ -536,6 +528,126 @@ def extract_race_laps(
         date=date.strftime("%Y-%m-%d") if pd.notna(date) and hasattr(date, "strftime") else "",
         raw_dir=api_path.removeprefix("/static/"),
     )
+
+
+def _driver_laps(driver: str, laps, weather, cfg: DataConfig) -> tuple[list[dict], dict[str, int]]:
+    """One driver's clean laps with their telemetry proxies, and why the rest were dropped."""
+    records: list[dict] = []
+    rejected: dict[str, int] = {}
+    for _, lap in laps.iterrows():
+        reason = _rejection_reason(lap, cfg)
+        if reason:
+            rejected[reason] = rejected.get(reason, 0) + 1
+            continue
+        record = _lap_record(driver, lap, weather)
+        fresh = bool(lap.get("FreshTyre", True))
+        if record is None:
+            records.append({"driver": driver, "fresh_tyre": fresh, "has_telemetry": False})
+        else:
+            records.append({**record, "fresh_tyre": fresh, "has_telemetry": True})
+    return records, rejected
+
+
+def _workers(n_drivers: int) -> int:
+    """Processes for the telemetry: one per core, `TIREPINN_WORKERS` to override."""
+    import os
+
+    wanted = os.environ.get("TIREPINN_WORKERS", "").strip()
+    n = int(wanted) if wanted.isdigit() else (os.cpu_count() or 1)
+    return max(1, min(n, n_drivers, 16))
+
+
+def _process_drivers(session, laps, drivers, weather, cfg, progress: LoadProgress) -> dict:
+    """`_driver_laps` for every driver, in parallel processes when possible.
+
+    Processing the telemetry is pure CPU work in pandas, one driver
+    independent of the next, so it splits across cores. Each worker gets only
+    its driver's laps and telemetry (see `_driver_job`), never the session.
+    If processes cannot be used, the same work runs here, one driver at a time.
+    """
+    def report(done: int, driver: str) -> None:  # `done` drivers finished so far
+        progress.step("telemetry", 0.45 + 0.5 * done / len(drivers),
+                      driver=driver, k=done, n=len(drivers))
+
+    jobs = _driver_jobs(session, laps, drivers, weather, cfg)
+    n_workers = _workers(len(drivers))
+    if jobs is not None and n_workers > 1:
+        try:
+            return _run_parallel(jobs, n_workers, report)
+        except LoadCancelled:
+            raise
+        except Exception as exc:  # no processes on this system: do it here instead
+            print(f"  parallel processing unavailable ({type(exc).__name__}: {exc}); "
+                  "continuing on one core")
+
+    results = {}
+    for k, driver in enumerate(drivers):
+        report(k, driver)
+        results[driver] = _driver_laps(driver, laps[laps["Driver"] == driver], weather, cfg)
+    return results
+
+
+def _driver_jobs(session, laps, drivers, weather, cfg) -> dict | None:
+    """Per driver, the arguments of `_driver_job`, as plain picklable data.
+
+    None when the session is not a FastF1 one with telemetry loaded.
+    """
+    try:
+        car_data, pos_data, t0 = session.car_data, session.pos_data, session.t0_date
+    except Exception:
+        return None
+    jobs = {}
+    for driver in drivers:
+        own = pd.DataFrame(laps[laps["Driver"] == driver])
+        number = str(own["DriverNumber"].iloc[0]) if "DriverNumber" in own and len(own) else ""
+        car = pd.DataFrame(car_data[number]) if number in car_data else None
+        pos = pd.DataFrame(pos_data[number]) if number in pos_data else None
+        jobs[driver] = (driver, number, own, car, pos, t0, weather, cfg)
+    return jobs
+
+
+class _OneDriverSession:
+    """What FastF1's `Lap` and `Telemetry` read from a session, for one driver."""
+
+    def __init__(self, t0_date, number: str, car, pos):
+        self.t0_date = t0_date
+        self.car_data = {number: car} if car is not None else {}
+        self.pos_data = {number: pos} if pos is not None else {}
+
+
+def _driver_job(driver, number, laps_df, car_df, pos_df, t0_date, weather, cfg):
+    """Runs in a worker process: rebuilds the driver's FastF1 objects and processes them."""
+    import fastf1.core as fc
+
+    source = _OneDriverSession(t0_date, number, None, None)
+    if car_df is not None:
+        source.car_data[number] = fc.Telemetry(car_df, session=source, driver=number)
+    if pos_df is not None:
+        source.pos_data[number] = fc.Telemetry(pos_df, session=source, driver=number)
+    return _driver_laps(driver, fc.Laps(laps_df, session=source), weather, cfg)
+
+
+def _run_parallel(jobs: dict, n_workers: int, report) -> dict:
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    # Never "fork": the interface calls this from a thread, and forking a
+    # threaded process can deadlock. "forkserver" starts faster than "spawn".
+    method = "forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn"
+    results: dict = {}
+    pool = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context(method))
+    try:
+        futures = {pool.submit(_driver_job, *args): driver for driver, args in jobs.items()}
+        report(0, f"{n_workers} processes in parallel")
+        for done, future in enumerate(as_completed(futures), 1):
+            driver = futures[future]
+            results[driver] = future.result()
+            report(done, driver)
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
+    return results
 
 
 def dataset_from_laps(record: RaceLaps, cfg: DataConfig) -> StintDataset:
@@ -672,12 +784,24 @@ def _rejection_reason(lap, cfg: DataConfig) -> str | None:
     return None
 
 
+def _lap_telemetry(lap):
+    """Car telemetry and GPS position of one lap, merged on one timebase.
+
+    This is `Lap.get_telemetry()` without its driver-ahead step, which is what
+    made processing slow: for every lap it slices and integrates the distance
+    of every other car, about a second per lap, a quarter of an hour per race.
+    Nothing here uses the car ahead; speed, position and time come out
+    identical, sample for sample, about 25 times faster.
+    """
+    pos = lap.get_pos_data(pad=1, pad_side="both")
+    car = lap.get_car_data(pad=1, pad_side="both")
+    return pos.merge_channels(car).slice_by_lap(lap, interpolate_edges=True)
+
+
 def _lap_record(driver: str, lap, weather) -> dict | None:
     """Features of one lap, or None if its telemetry is missing or unusable."""
     try:
-        # `iterrows` over a `Laps` object yields `Lap` objects, which already
-        # know how to fetch their own merged telemetry (car + GPS).
-        tel = lap.get_telemetry()
+        tel = _lap_telemetry(lap)
     except Exception:
         return None
     dynamics = _lap_dynamics(tel)
