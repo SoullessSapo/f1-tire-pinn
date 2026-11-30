@@ -217,9 +217,17 @@ def loss_curves(steps, terms, labels, phases=None, lbfgs_planned: bool = False) 
 
     Both panels share the (log) loss axis, so the right one reads as a
     continuation of the left one.
+
+    A term can be exactly 0 (the bound d <= d_max, once no point exceeds it),
+    which a log axis cannot draw: the line used to plunge off the chart. Zeros
+    are drawn on a dotted floor just below the smallest value, labelled "0",
+    and the tooltip says so.
     """
     arr = np.asarray(terms, dtype=float)
     steps = np.asarray(steps, dtype=float)
+    positive = arr[arr > 0]
+    floor = 10.0 ** (np.floor(np.log10(positive.min())) - 1) if positive.size else 1e-8
+    has_zero = bool((arr <= 0).any())
     adam, lbfgs = _split_phases(steps, phases)
     two = lbfgs_planned or bool(lbfgs)
     fig = make_subplots(
@@ -241,12 +249,22 @@ def loss_curves(steps, terms, labels, phases=None, lbfgs_planned: bool = False) 
         # A line needs two points: until then, show the points themselves.
         mode = "lines" if len(idx) > 2 else "lines+markers"
         for name, y, color, width in series:
+            shown = np.where(y > 0, y, floor)
+            text = ["0 (se cumple)" if v <= 0 else f"{v:.4g}" for v in y]
             fig.add_trace(
-                go.Scatter(x=x, y=y, name=name, legendgroup=name, showlegend=col == 1,
+                go.Scatter(x=x, y=shown, name=name, legendgroup=name, showlegend=col == 1,
                            mode=mode, line=dict(width=width, color=color),
-                           marker=dict(size=7, color=color)),
+                           marker=dict(size=7, color=color), customdata=text,
+                           hovertemplate=f"{name}: %{{customdata}}<extra></extra>"),
                 row=1, col=col,
             )
+    if has_zero:
+        for _, _, col in panels:
+            fig.add_hline(y=floor, line=dict(dash="dot", width=1, color=OBSERVED),
+                          row=1, col=col)
+        fig.add_annotation(text="0 · cota cumplida", showarrow=False, xref="x domain",
+                           yref="y", x=0.01, y=np.log10(floor), yshift=9, xanchor="left",
+                           font=dict(size=11, color=OBSERVED))
     if two and not lbfgs:
         # In page coordinates: with a shared y axis, "x2/y2 domain" lands in panel 1.
         lo, hi = fig.layout.xaxis2.domain
@@ -296,7 +314,7 @@ def parameter_traces(trace, names, truth=None, phases=None) -> go.Figure:
         if lbfgs:
             fig.add_vline(x=steps[lbfgs[0]], line=dict(width=1, dash="dot", color=OBSERVED),
                           row=r, col=c)
-    title = "Problema inverso: parámetros físicos durante el entrenamiento"
+    title = "Problema inverso: valor estimado de cada parámetro físico durante el entrenamiento"
     if truth is not None:
         title += " (línea discontinua = valor real)"
     fig.update_xaxes(title="Iteración total", row=rows)
