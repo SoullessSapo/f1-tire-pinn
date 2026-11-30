@@ -9,7 +9,7 @@ import history
 import pandas as pd
 import streamlit as st
 from job import loss_labels
-from session import ROOT, busy, ss
+from session import ROOT, ss
 from ui import TRUTH, empty, fmt_seconds, kpi, plot
 
 SHORT = {"PINN": "PINN", "Linear (classic)": "Lineal", "LSTM (black box)": "LSTM"}
@@ -17,6 +17,18 @@ SHORT = {"PINN": "PINN", "Linear (classic)": "Lineal", "LSTM (black box)": "LSTM
 
 def _is_open(folder: Path) -> bool:
     return ss.result is not None and Path(ss.result.out_dir).resolve() == Path(folder).resolve()
+
+
+def _open(run: dict) -> None:
+    """Load a saved run into the result tabs; a run that cannot be read says why."""
+    try:
+        with st.spinner(f"Abriendo el entrenamiento #{run['number']}…"):
+            ss.result = history.load_run(run["folder"])
+        ss.opened_run = (str(Path(run["folder"]).resolve()), _label(run))
+        ss.pop("history_error", None)
+    except Exception as exc:  # an old or partly written folder must not break the tab
+        ss.history_error = (f"No se pudo abrir el entrenamiento #{run['number']}: "
+                            f"{type(exc).__name__}: {exc}")
 
 
 def _label(run: dict) -> str:
@@ -36,7 +48,7 @@ def _table(runs: list[dict]) -> pd.DataFrame:
             mode = f"Stints al azar ({100 * r['test_fraction']:.0f} % prueba)"
         rows.append({
             "#": r["number"],
-            "": "● abierto" if _is_open(r["folder"]) else "",
+            "Abierto": "✅" if _is_open(r["folder"]) else "",
             "Fecha": r["saved_at"],
             "Datos": r["data"],
             "Evaluación": mode,
@@ -60,33 +72,51 @@ def render() -> None:
                    "sus modelos siguen disponibles en **🗄️ Archivo** → pestaña **Modelos guardados**.")
         return
 
-    st.write(f"**{len(runs)} entrenamientos guardados.** Elige uno para ver cómo entrenó y "
-             "ábrelo para recorrer sus resultados en **📈 Resultados** y **🔎 Carrera a carrera**.")
-    st.dataframe(
+    st.write(f"**{len(runs)} entrenamientos guardados.** Haz click en una fila para abrirlo: "
+             "sus resultados pasan a **📈 Resultados**, **🔎 Carrera a carrera** y **🏁 Estrategia**.")
+    # The key changes when a run is added, so a selection never lands on a shifted row.
+    event = st.dataframe(
         _table(runs).style.format(precision=3, na_rep="—"), width="stretch", hide_index=True,
+        key=f"history_table_{len(runs)}", on_select="rerun", selection_mode="single-row",
         column_config={"Stints": st.column_config.TextColumn(
             "Stints", help="Entrenamiento / prueba")},
     )
-    if len(runs) > 1:
-        plot(st, charts.history_rmse(runs), key="history-rmse")
-
-    st.divider()
-    run = runs[[_label(r) for r in runs].index(
-        st.selectbox("Entrenamiento", [_label(r) for r in runs]))]
+    picked = [runs[i] for i in event.selection.rows if i < len(runs)]
+    if picked:
+        run = picked[0]
+        # Open on a new click only: a selection left in the table must not replace a
+        # training that finished afterwards.
+        if ss.get("history_picked") != str(run["folder"]):
+            ss.history_picked = str(run["folder"])
+            if not _is_open(run["folder"]):
+                _open(run)
+                st.rerun()  # redraw the table with its «● abierto» mark
+    else:
+        ss.history_picked = None
+        run = next((r for r in runs if _is_open(r["folder"])), runs[0])
     folder = run["folder"]
 
+    st.divider()
     c1, c2 = st.columns([3, 1], vertical_alignment="center")
+    c1.markdown(f"**{_label(run)}**")
     c1.caption(f"Carpeta `{folder.relative_to(ROOT) if folder.is_relative_to(ROOT) else folder}` · "
                f"semilla {run['seed']} · parámetros estimados: {', '.join(run['free_params'])}")
     if _is_open(folder):
         c2.success("Abierto", icon="✅")
-    elif c2.button("📂 Abrir resultados", type="primary", width="stretch", disabled=busy(),
-                   help="Lo carga en 📈 Resultados, 🔎 Carrera a carrera y 🏁 Estrategia, "
-                        "en lugar del último entrenamiento."):
-        with st.spinner("Cargando el modelo y sus datos…"):
-            ss.result = history.load_run(folder)
-        st.toast("Entrenamiento abierto: míralo en 📈 Resultados o 🔎 Carrera a carrera")
-        st.rerun()
+    else:
+        c2.button("📂 Abrir resultados", type="primary", width="stretch", on_click=_open,
+                  args=(run,), help="Lo carga en 📈 Resultados, 🔎 Carrera a carrera y "
+                                    "🏁 Estrategia, en lugar del último entrenamiento.")
+    error = ss.pop("history_error", None)
+    if error:
+        st.error(error)
+    elif _is_open(folder):
+        st.info(f"Estás viendo el entrenamiento **#{run['number']}**. Sus métricas y predicciones "
+                "están en las pestañas de arriba: **📈 Resultados**, **🔎 Carrera a carrera** y "
+                "**🏁 Estrategia**.", icon="👆")
+    if len(runs) > 1:
+        with st.expander("📉 Error de cada entrenamiento"):
+            plot(st, charts.history_rmse(runs), key="history-rmse")
 
     best = min(run["rmse"].values()) if run["rmse"] else None
     cols = st.columns(max(len(run["rmse"]), 1) + 1)

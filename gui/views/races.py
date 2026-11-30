@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 from analysis import race_names, race_of, stint_errors
 from session import ss
-from ui import compound_badge, empty, kpi, plot, roles
+from ui import compound_badge, empty, kpi, opened_from_history, plot, roles
 
 
 def render() -> None:
@@ -16,6 +16,7 @@ def render() -> None:
         empty("🔎", "Entrena un modelo para recorrer sus carreras",
               "Aquí verás, carrera por carrera y stint por stint, cómo predice cada modelo.")
         return
+    opened_from_history(res)
     phys = res.cfg.physics
     fallback = res.cfg.data.gp if res.cfg.data.source == "fastf1" else "Banco sintético"
     names = race_names(res.cfg)

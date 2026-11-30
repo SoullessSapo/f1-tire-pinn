@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import charts
 import pandas as pd
 import streamlit as st
@@ -130,6 +132,14 @@ def compound_badge(compound: str) -> str:
     color = charts.COMPOUND_COLORS.get(compound.upper(), charts.OBSERVED)
     return (f'<span class="tyre" style="border-color:{color};color:{color}">'
             f'● {compound.title()}</span>')
+
+
+def opened_from_history(res) -> None:
+    """Say so when the result tabs show a run reopened from 🗂️ Historial."""
+    opened = ss.get("opened_run")
+    if opened and opened[0] == str(Path(res.out_dir).resolve()):
+        st.info(f"Viendo un entrenamiento del historial: **{opened[1]}**. Para ver otro, "
+                "elígelo en **🗂️ Historial**.", icon="🗂️")
 
 
 def roles(cfg: Config) -> tuple[str, str]:

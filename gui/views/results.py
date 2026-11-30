@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 from analysis import diagnose
 from session import ss
-from ui import TRUTH, empty, fmt_seconds, kpi, plot, roles
+from ui import TRUTH, empty, fmt_seconds, kpi, opened_from_history, plot, roles
 
 
 def show_diagnosis(res) -> None:
@@ -68,6 +68,7 @@ def render() -> None:
               "Aquí aparecen las métricas, el diagnóstico y las predicciones cuando termine "
               "un entrenamiento.")
         return
+    opened_from_history(res)
     train_label, test_label = roles(res.cfg)
     st.caption(f"Entrenado en {fmt_seconds(res.seconds)} · {len(res.train)} stints de "
                f"{train_label}, {len(res.test)} de {test_label} · guardado en `{res.out_dir}`")
