@@ -8,7 +8,7 @@ import streamlit as st
 from job import Settings
 from session import ss
 
-from tirepinn import f1account
+from tirepinn import f1account, race_library
 from tirepinn.config import CONTEXT_NAMES, LEARNABLE_PARAMS, REAL_DATA_FREE_PARAMS
 
 PRESETS = {
@@ -56,7 +56,7 @@ def _f1_account(sb) -> None:
         st.caption(
             "La F1 solo entrega sus datos de tiempos a una cuenta con **F1 TV** activo. La "
             "contraseña se usa una vez para pedir un permiso temporal y no se guarda. Las "
-            "carreras ya descargadas en `cache/` cargan sin cuenta."
+            "carreras ya descargadas (🗄️ Archivo → Carreras descargadas) cargan sin cuenta."
         )
         if from_env:
             st.caption("`F1_USERNAME` y `F1_PASSWORD` están definidas: FastF1 las usará al "
@@ -75,6 +75,28 @@ def _f1_account(sb) -> None:
                     st.rerun()
 
 
+def _library_status(sb, s: Settings) -> None:
+    """Which chosen races are already on disk, and so load without downloading."""
+    if not s.gps:
+        return
+    root = race_library.cache_root()
+    def on_disk(gp: str) -> bool:
+        if s.split_mode != "practice":
+            return race_library.find(root, s.year, gp, s.session) is not None
+        # Sprint weekends have FP1 only: one practice session is enough.
+        return (race_library.find(root, s.year, gp, "R") is not None
+                and any(race_library.find(root, s.year, gp, x) for x in s.practice_sessions))
+
+    have = [gp for gp in s.gps if on_disk(gp)]
+    new = [gp for gp in s.gps if gp not in have]
+    parts = []
+    if have:
+        parts.append("📚 **Ya descargadas** (cargan en segundos, sin cuenta): " + ", ".join(have))
+    if new:
+        parts.append("⬇️ **Se descargan la primera vez**: " + ", ".join(new))
+    sb.caption("  \n".join(parts) + "  \nVer **🗄️ Archivo → Carreras descargadas**.")
+
+
 def render() -> Settings:
     st.sidebar.markdown(
         '<div class="brand"><div class="bar"></div><div><div class="name">🏎️ F1 Tire PINN</div>'
@@ -84,8 +106,11 @@ def render() -> Settings:
 
     sb = st.sidebar.container(border=True)
     _step(sb, 1, "Datos", "qué carreras y cómo evaluar")
+    for key, value in (("source", "synthetic"), ("year", 2023), ("gps", ["Monza"]),
+                       ("session_code", "R")):
+        ss.setdefault(key, value)
     source = sb.radio(
-        "Fuente", ["synthetic", "fastf1"], horizontal=True,
+        "Fuente", ["synthetic", "fastf1"], horizontal=True, key="source",
         format_func=lambda s: "Sintético (con verdad)" if s == "synthetic" else "F1 real (FastF1)",
     )
     s = Settings(source=source)
@@ -95,9 +120,11 @@ def render() -> Settings:
         s.noise_delta_s = sb.number_input("Ruido en el tiempo de vuelta [s]", 0.0, 1.0, 0.06, 0.01)
     else:
         _f1_account(sb)
-        s.year = int(sb.number_input("Temporada", 2018, 2030, 2023))
+        s.year = int(sb.number_input("Temporada", 2018, 2030, key="year"))
+        # Races picked in the library may carry FastF1's own name ("Italian Grand Prix").
+        options = CIRCUITS + [gp for gp in ss.gps if gp not in CIRCUITS]
         s.gps = tuple(sb.multiselect(
-            "Carreras", CIRCUITS, default=["Monza"], accept_new_options=True,
+            "Carreras", options, key="gps", accept_new_options=True,
             help="Con varias carreras el contexto varía de verdad; con una sola, el modelo "
                  "apenas ve algo más que el efecto del compuesto.",
         ))
@@ -138,7 +165,9 @@ def render() -> Settings:
                      "empiezan con algo de desgaste, y el modelo supone d = 0 al inicio.",
             )
         else:
-            s.session = sb.selectbox("Sesión", ["R", "S", "FP1", "FP2", "FP3", "Q"])
+            s.session = sb.selectbox("Sesión", ["R", "S", "FP1", "FP2", "FP3", "Q"],
+                                     key="session_code")
+        _library_status(sb, s)
         adv = sb.expander("Opciones avanzadas de datos")
         drivers = adv.text_input("Pilotos (vacío = todos)", placeholder="VER HAM LEC")
         s.drivers = tuple(d.upper() for d in drivers.split())

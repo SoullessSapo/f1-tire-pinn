@@ -36,8 +36,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from . import race_library
 from .config import COMPOUND_INDEX, DataConfig, PhysicsConfig
 from .dataset import Stint, StintDataset
+from .race_library import RaceLaps
 
 _G = 9.80665
 
@@ -248,9 +250,10 @@ def load_session(cfg: DataConfig):
     So the load is checked here and the logged reason is raised instead.
     """
     fastf1 = _require_fastf1()
+    root = race_library.cache_root(cfg.cache_dir)
     # FastF1 refuses to use a cache directory that does not exist yet.
-    Path(cfg.cache_dir).mkdir(parents=True, exist_ok=True)
-    fastf1.Cache.enable_cache(cfg.cache_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    fastf1.Cache.enable_cache(str(root))
     session = fastf1.get_session(cfg.year, cfg.gp, cfg.session)
     collected = _Warnings()
     logger = logging.getLogger("fastf1")
@@ -288,24 +291,108 @@ def _load_failure(cfg: DataConfig, messages: list[str]) -> str:
 
 
 def build_dataset(cfg: DataConfig, phys: PhysicsConfig, session=None) -> StintDataset:
-    """Build the stint set from a FastF1 session.
+    """Build the stint set of one session.
 
     Four steps: per-lap features from telemetry, non-dimensionalisation,
     race-lap correction (fuel burn + track evolution), and assembly of stints.
+    The first, slow one comes from the race library when the session was used
+    before (see `race_laps`); the other three take seconds.
     """
-    session = session or load_session(cfg)
+    record = extract_race_laps(cfg, session) if session is not None else race_laps(cfg)
+    return dataset_from_laps(record, cfg)
+
+
+# --------------------------------------------------------------------------
+# Step 1: raw per-lap features, once per session (the race library)
+# --------------------------------------------------------------------------
+def race_laps(cfg: DataConfig) -> RaceLaps:
+    """The session's per-lap table: from the library, or downloaded and processed once.
+
+    A library entry holds every driver and every set, so it serves any later
+    choice of drivers, filters or references without touching FastF1: no
+    download, no telemetry processing, no F1 TV account.
+    """
+    root = race_library.cache_root(cfg.cache_dir)
+    path = race_library.find(root, cfg.year, cfg.gp, cfg.session)
+    record = race_library.load(path) if path is not None else None
+    if record is not None:
+        print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: read from "
+              f"{path.relative_to(root)}, nothing downloaded")
+        return record
+    record = extract_race_laps(cfg, load_session(cfg))
+    saved = race_library.save(record, root)
+    print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: saved to {saved.relative_to(root)}, "
+          "later trainings reuse it")
+    return record
+
+
+def extract_race_laps(cfg: DataConfig, session) -> RaceLaps:
+    """Every clean lap of every driver, with its telemetry proxies.
+
+    The fresh-tire filter and the choice of drivers are deliberately not
+    applied here but in `dataset_from_laps`: that is what lets one download
+    serve every later setting. Laps on used sets are processed too, flagged
+    by `fresh_tyre`.
+    """
     laps = session.laps
     if laps is None or len(laps) == 0:
         raise RuntimeError("The session contains no loaded laps")
-
     total_laps = int(getattr(session, "total_laps", 0) or laps["LapNumber"].max())
-    drivers = list(cfg.drivers) if cfg.drivers else sorted(laps["Driver"].dropna().unique())
+    drivers = sorted(str(d) for d in laps["Driver"].dropna().unique())
+    weather = _track_temp_series(session)
+    any_set = replace(cfg, only_fresh_tyres=False)
 
-    df, rejected = _lap_features(laps, drivers, cfg, _track_temp_series(session))
+    records: list[dict] = []
+    rejected: dict[str, dict[str, int]] = {}
+    for driver in drivers:
+        for _, lap in laps[laps["Driver"] == driver].iterrows():
+            reason = _rejection_reason(lap, any_set)
+            if reason:
+                counts = rejected.setdefault(driver, {})
+                counts[reason] = counts.get(reason, 0) + 1
+                continue
+            record = _lap_record(driver, lap, weather)
+            fresh = bool(lap.get("FreshTyre", True))
+            if record is None:
+                records.append({"driver": driver, "fresh_tyre": fresh, "has_telemetry": False})
+            else:
+                records.append({**record, "fresh_tyre": fresh, "has_telemetry": True})
+
+    timing = _lap_timing(laps, any_set)
+    event = getattr(session, "event", None)
+    date = getattr(session, "date", None)
+    api_path = str(getattr(session, "api_path", "") or "")
+    return RaceLaps(
+        year=int(cfg.year),
+        gp=cfg.gp,
+        session=cfg.session,
+        total_laps=total_laps,
+        drivers=drivers,
+        features=pd.DataFrame.from_records(records),
+        timing=timing,
+        rejected=rejected,
+        event_name=str(event["EventName"]) if event is not None else "",
+        location=str(event["Location"]) if event is not None else "",
+        date=date.strftime("%Y-%m-%d") if pd.notna(date) and hasattr(date, "strftime") else "",
+        raw_dir=api_path.removeprefix("/static/"),
+    )
+
+
+def dataset_from_laps(record: RaceLaps, cfg: DataConfig) -> StintDataset:
+    """Steps 2-4 on a library entry: filters, normalisation, correction, stints."""
+    drivers = list(cfg.drivers) if cfg.drivers else list(record.drivers)
+    df, rejected = _select_laps(record, drivers, cfg)
     df = _add_normalised_context(df, cfg)
     # The race-lap effect is measured on every driver even when only a few are
     # kept: it is identified by comparing cars, and needs only lap times.
-    timing = _lap_timing(laps, cfg) if cfg.drivers else df
+    if cfg.drivers:
+        timing = record.timing
+        if cfg.only_fresh_tyres:
+            timing = timing[timing["fresh_tyre"].astype(bool)]
+        timing = timing.drop(columns="fresh_tyre").reset_index(drop=True)
+    else:
+        timing = df
+    total_laps = record.total_laps
     df["lap_time_corr"] = df["lap_time"] - _race_lap_correction(df, timing, cfg, total_laps)
 
     stints = []
@@ -335,35 +422,39 @@ def build_dataset(cfg: DataConfig, phys: PhysicsConfig, session=None) -> StintDa
     )
 
 
-# --------------------------------------------------------------------------
-# Step 1: raw per-lap features
-# --------------------------------------------------------------------------
-def _lap_features(
-    laps, drivers: Sequence[str], cfg: DataConfig, weather
+def _select_laps(
+    record: RaceLaps, drivers: Sequence[str], cfg: DataConfig
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-    """One row per lap that passes the quality filters, with its telemetry proxies.
+    """The laps of `drivers` that pass every filter, with the rejection counts.
 
-    Also returns how many laps each filter rejected: when a session yields
-    nothing, that count is the only way to tell which filter is to blame.
+    The counts are what tells, when a session yields nothing, which filter is to
+    blame. A lap on a used set counts as such even without telemetry, as it did
+    when the filter ran before the telemetry was fetched.
     """
-    records = []
     rejected: dict[str, int] = {}
     for driver in drivers:
-        for _, lap in laps[laps["Driver"] == driver].iterrows():
-            reason = _rejection_reason(lap, cfg)
-            record = None if reason else _lap_record(driver, lap, weather)
-            if record is None:
-                reason = reason or "no telemetry"
-                rejected[reason] = rejected.get(reason, 0) + 1
-                continue
-            records.append(record)
+        for reason, n in record.rejected.get(driver, {}).items():
+            rejected[reason] = rejected.get(reason, 0) + n
 
-    if not records:
+    feats = record.features
+    keep = pd.Series(dtype=bool)
+    if not feats.empty:
+        feats = feats[feats["driver"].isin(drivers)]
+        fresh = feats["fresh_tyre"].astype(bool)
+        used = ~fresh if cfg.only_fresh_tyres else pd.Series(False, index=feats.index)
+        no_tel = ~used & ~feats["has_telemetry"].astype(bool)
+        for reason, mask in (("used set", used), ("no telemetry", no_tel)):
+            if mask.any():
+                rejected[reason] = rejected.get(reason, 0) + int(mask.sum())
+        keep = ~used & ~no_tel
+
+    if not keep.any():
         raise RuntimeError(
             f"No lap survived the quality filters (rejected: {_describe(rejected)}). Try "
             "another session, more drivers, or relax `only_fresh_tyres`."
         )
-    return pd.DataFrame.from_records(records), rejected
+    df = feats[keep].drop(columns=["fresh_tyre", "has_telemetry"]).reset_index(drop=True)
+    return df.astype({"stint": int, "lap_number": int}), rejected
 
 
 def _describe(rejected: dict[str, int]) -> str:
@@ -374,7 +465,8 @@ def _lap_timing(laps, cfg: DataConfig) -> pd.DataFrame:
     """The clean laps of every driver, timing only, without telemetry.
 
     Enough to estimate the race-lap effect, and cheap: fetching and
-    differentiating telemetry is what makes a race take minutes.
+    differentiating telemetry is what makes a race take minutes. `fresh_tyre`
+    lets the fresh-tire filter be applied afterwards.
     """
     rows = []
     for _, lap in laps.iterrows():
@@ -387,9 +479,10 @@ def _lap_timing(laps, cfg: DataConfig) -> pd.DataFrame:
             "tyre_life": float(tyre_life) if pd.notna(tyre_life) else np.nan,
             "compound": str(lap.get("Compound", "MEDIUM")).upper(),
             "lap_time": float(lap["LapTime"].total_seconds()),
+            "fresh_tyre": bool(lap.get("FreshTyre", True)),
         })
     return pd.DataFrame.from_records(
-        rows, columns=["driver", "lap_number", "tyre_life", "compound", "lap_time"]
+        rows, columns=["driver", "lap_number", "tyre_life", "compound", "lap_time", "fresh_tyre"]
     )
 
 
@@ -607,7 +700,7 @@ def _dataset_cache_path(cfg: DataConfig, gps: Sequence[str]) -> Path:
     )
     digest = hashlib.sha1(key.encode()).hexdigest()[:12]
     return (
-        Path(cfg.cache_dir) / "datasets" / f"{cfg.year}-{cfg.session}-{len(gps)}races-{digest}.pkl"
+        race_library.cache_root(cfg.cache_dir) / "datasets" / f"{cfg.year}-{cfg.session}-{len(gps)}races-{digest}.pkl"
     )
 
 

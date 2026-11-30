@@ -190,7 +190,7 @@ app menu (⋮ → Settings).
 | Resultados | a convergence diagnosis (short training, parameters pinned at their bounds, invented cliffs, worse than the linear baseline, ...), the metrics table, training-versus-test error per model, error and physical-violation charts, per-stint RMSE and the learned parameters (with ground-truth recovery on the synthetic bench) |
 | Carrera a carrera | pick a race and step through its stints one by one: every model's prediction and RMSE, the PINN's latent states, and a grid of the whole race |
 | Estrategia | move the conditions and compound and get the wear curve, the lap at which `d` reaches `d_crit`, remaining life, a compound comparison and the decision map |
-| Archivo | *Modelos guardados*: reopen any model under `outputs/` to use it in *Estrategia* without retraining; *Figuras*: the six report PNGs of any trained model |
+| Archivo | *Carreras descargadas*: the race library (see below): reuse races already on disk in a new training, or delete them; *Modelos guardados*: reopen any model under `outputs/` to use it in *Estrategia* without retraining; *Figuras*: the six report PNGs of any trained model |
 
 The sidebar exposes the same options as `run_train.py` (plus learning rate,
 network size, collocation points and the data-term weight). It runs the same
@@ -254,7 +254,30 @@ export F1_USERNAME="you@example.com"     # Windows: set F1_USERNAME=you@example.
 export F1_PASSWORD="..."                 # Windows: set F1_PASSWORD=...
 ```
 
-Races already downloaded into `cache/` keep loading without signing in.
+Races already downloaded keep loading without signing in.
+
+#### Race library: download once, train many times
+
+Each session is downloaded and processed **once**. What is kept, in
+`cache/laps/<year>/<race>-<session>.pkl`, is the per-lap table before any
+modelling choice: every clean lap of every driver with its telemetry proxies,
+used sets included. Drivers, minimum stint length, fresh-tire filter,
+evaluation mode, normalisation references and fuel correction are all applied
+afterwards, so any later training on those races loads them in seconds,
+offline and without an F1 TV account, whatever its settings.
+
+- In the interface, **🗄️ Archivo → Carreras descargadas** lists what is on disk;
+  select rows and press *Usar para entrenar* to put them in the sidebar, or
+  delete them. The sidebar also says which of the chosen races are already
+  downloaded.
+- From the terminal: `PYTHONPATH=src python -m tirepinn.race_library` lists them.
+- `cache/` sits at the project root wherever the program is started from. Set
+  `TIREPINN_CACHE` to keep it elsewhere (another disk, or one cache shared by
+  several copies of the project); copying the folder moves the library to
+  another computer.
+- Sessions FastF1 downloaded before the library existed appear as *Solo
+  descargada*: the first use processes their telemetry (minutes) without
+  downloading them again.
 
 Inference and latency measurement with a trained model:
 
@@ -764,6 +787,7 @@ src/tirepinn/
   dataset.py         Stint / StintDataset, splitting, domain bounds
   data_synthetic.py  test bench with known ground truth
   data_fastf1.py     real telemetry and feature engineering
+  race_library.py    downloaded races, processed once and reused by every training
   baselines.py       classic linear and LSTM
   evaluate.py        metrics
   plots.py           figures

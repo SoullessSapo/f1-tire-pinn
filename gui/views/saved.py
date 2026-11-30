@@ -88,7 +88,12 @@ def render_models() -> None:
 
 
 def render_archive() -> None:
-    models, figures = st.tabs(["💾 Modelos guardados", "🖼️ Figuras"])
+    from views import library
+
+    races, models, figures = st.tabs(["🏎️ Carreras descargadas", "💾 Modelos guardados",
+                                      "🖼️ Figuras"])
+    with races:
+        library.render()
     with models:
         render_models()
     with figures:
