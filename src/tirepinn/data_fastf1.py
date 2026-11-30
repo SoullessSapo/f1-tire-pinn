@@ -253,7 +253,10 @@ def load_session(cfg: DataConfig):
     root = race_library.cache_root(cfg.cache_dir)
     # FastF1 refuses to use a cache directory that does not exist yet.
     root.mkdir(parents=True, exist_ok=True)
-    fastf1.Cache.enable_cache(str(root))
+    if hasattr(fastf1.Cache, "configure"):  # FastF1 >= 3.9
+        fastf1.Cache.configure(cache_dir=str(root))
+    else:  # deprecated since 3.9, warns on 3.10
+        fastf1.Cache.enable_cache(str(root))
     session = fastf1.get_session(cfg.year, cfg.gp, cfg.session)
     collected = _Warnings()
     logger = logging.getLogger("fastf1")
