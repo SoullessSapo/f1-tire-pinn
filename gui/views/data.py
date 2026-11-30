@@ -22,8 +22,9 @@ def render(settings: Settings) -> None:
         start("data", settings)
         st.rerun()
     if settings.source == "fastf1":
-        c2.caption("FastF1 descarga la telemetría la primera vez (minutos por carrera); "
-                   "después se lee de la caché en `cache/`.")
+        c2.caption("Cada carrera se descarga y procesa solo la primera vez (minutos). Después "
+                   "se reutiliza en segundos con cualquier ajuste, sin internet ni cuenta: ver "
+                   "**🗄️ Archivo → Carreras descargadas**.")
 
     if data_entry is None:
         empty("📥", "Todavía no hay datos",

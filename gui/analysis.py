@@ -5,11 +5,12 @@ from __future__ import annotations
 import numpy as np
 
 from tirepinn.config import Config
+from tirepinn.dataset import race_codes
 
 
 def race_names(cfg: Config) -> dict[str, str]:
     """Stint-id prefix -> race name, as `build_multi_dataset` builds the prefix."""
-    return {gp[:3].upper(): gp for gp in (cfg.data.gps or (cfg.data.gp,))}
+    return {code: gp for gp, code in race_codes(cfg.data.gps or (cfg.data.gp,)).items()}
 
 
 def race_of(stint, names: dict[str, str], fallback: str) -> str:

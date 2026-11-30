@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import charts
+import glossary
 import numpy as np
 import pandas as pd
 import streamlit as st
 from analysis import diagnose
 from session import ss
-from ui import TRUTH, empty, fmt_seconds, kpi, plot, roles
+from ui import TRUTH, empty, fmt_seconds, kpi, opened_from_history, plot, roles
 
 
 def show_diagnosis(res) -> None:
@@ -49,6 +50,17 @@ def generalization(res) -> None:
                        "temperatura de pista; energía, carga y velocidad vienen de las prácticas.")
 
 
+def _glossary(container, names) -> None:
+    """What each parameter means and which equation it belongs to."""
+    with container.expander("📖 ¿Qué significa cada parámetro?"):
+        st.markdown(glossary.EQUATIONS)
+        # A markdown table wraps long text; a dataframe cell would cut it.
+        rows = [f"| **{glossary.PARAMS[n][0]}** | `{n}` | {glossary.PARAMS[n][1]} | "
+                f"{glossary.PARAMS[n][2]} |" for n in names if n in glossary.PARAMS]
+        st.markdown("| Símbolo | Nombre | Qué es | Qué hace |\n|---|---|---|---|\n"
+                    + "\n".join(rows))
+
+
 def render() -> None:
     res = ss.result
     if res is None:
@@ -56,6 +68,7 @@ def render() -> None:
               "Aquí aparecen las métricas, el diagnóstico y las predicciones cuando termine "
               "un entrenamiento.")
         return
+    opened_from_history(res)
     train_label, test_label = roles(res.cfg)
     st.caption(f"Entrenado en {fmt_seconds(res.seconds)} · {len(res.train)} stints de "
                f"{train_label}, {len(res.test)} de {test_label} · guardado en `{res.out_dir}`")
@@ -92,18 +105,23 @@ def render() -> None:
     free = set(res.cfg.pinn.free_params)
     synthetic = res.cfg.data.source == "synthetic"
     ptable = pd.DataFrame([{
-        "Parámetro": n, "Valor": v, "Estado": "estimado" if n in free else "fijo",
+        "Parámetro": glossary.PARAMS.get(n, (n,))[0],
+        "Significado": glossary.short(n),
+        "Valor": v, "Estado": "estimado" if n in free else "fijo",
         **({"Valor real": TRUTH[n], "Error [%]": 100 * abs(v - TRUTH[n]) / abs(TRUTH[n]) if TRUTH[n] else None}
            if synthetic else {}),
     } for n, v in learned.items() if n != "p"])
-    c1, c2 = st.columns([2, 3])
-    c1.dataframe(ptable.style.format(precision=4, na_rep=""), width="stretch", hide_index=True)
+    c1, c2 = st.columns([1, 1])
+    c1.dataframe(ptable.style.format(precision=4, na_rep=""), width="stretch", hide_index=True,
+                 column_config={"Parámetro": st.column_config.TextColumn(width="small"),
+                                "Significado": st.column_config.TextColumn(width="medium")})
     if res.recovery:
         plot(c2, charts.parameter_recovery_bars(res.recovery))
         c2.caption(f"Error medio: {np.mean([r[3] for r in res.recovery]):.1f} %")
     elif not synthetic:
         c2.info("Con datos reales no existe un valor verdadero con el que comparar; los parámetros "
                 "no estimados se fijan en la calibración del banco sintético.")
+    _glossary(st, [n for n in learned if n != "p"] + ["p"])
 
     st.info("Para ver la predicción de cada stint, carrera por carrera, abre la pestaña "
             "**🔎 Carrera a carrera**.")

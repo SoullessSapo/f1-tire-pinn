@@ -185,6 +185,10 @@ class PINNConfig:
     free_params: tuple[str, ...] = LEARNABLE_PARAMS
     seed: int = 42
     float64: bool = False
+    # d/dtau carried through the network next to its forward pass, instead of
+    # two reverse-mode passes per step (see pinn.TangentFNN): same residual and
+    # gradients, about half the time per iteration. False = DeepXDE's jacobian.
+    fast_derivatives: bool = True
 
 
 @dataclass
@@ -207,9 +211,14 @@ class DataConfig:
     # Practice -> race mode: train on these sessions, test on the race of the
     # same weekends (see data_fastf1.build_practice_to_race). Empty = off.
     train_sessions: tuple[str, ...] = ()
+    # Held-out race mode: train on the other races, test on this one. Empty = off.
+    test_gp: str = ""
     session: str = "R"
     drivers: tuple[str, ...] = ()
     cache_dir: str = "cache"
+    # Only races already on disk (race library or FastF1's cache): FastF1 runs
+    # offline and a race that would need downloading is skipped, not fetched.
+    offline_only: bool = False
     # Correction for everything that changes lap time with race lap and is not
     # the tire: fuel burn plus track evolution. Estimating it per race beats
     # assuming a constant, because the effect scales with lap length and with how

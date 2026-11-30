@@ -217,9 +217,17 @@ def loss_curves(steps, terms, labels, phases=None, lbfgs_planned: bool = False) 
 
     Both panels share the (log) loss axis, so the right one reads as a
     continuation of the left one.
+
+    A term can be exactly 0 (the bound d <= d_max, once no point exceeds it),
+    which a log axis cannot draw: the line used to plunge off the chart. Zeros
+    are drawn on a dotted floor just below the smallest value, labelled "0",
+    and the tooltip says so.
     """
     arr = np.asarray(terms, dtype=float)
     steps = np.asarray(steps, dtype=float)
+    positive = arr[arr > 0]
+    floor = 10.0 ** (np.floor(np.log10(positive.min())) - 1) if positive.size else 1e-8
+    has_zero = bool((arr <= 0).any())
     adam, lbfgs = _split_phases(steps, phases)
     two = lbfgs_planned or bool(lbfgs)
     fig = make_subplots(
@@ -238,15 +246,30 @@ def loss_curves(steps, terms, labels, phases=None, lbfgs_planned: bool = False) 
             (labels[i], arr[idx, i], TERM_COLORS[i % len(TERM_COLORS)], 2)
             for i in range(arr.shape[1])
         ]
+        # A line needs two points: until then, show the points themselves.
+        mode = "lines" if len(idx) > 2 else "lines+markers"
         for name, y, color, width in series:
+            shown = np.where(y > 0, y, floor)
+            text = ["0 (se cumple)" if v <= 0 else f"{v:.4g}" for v in y]
             fig.add_trace(
-                go.Scatter(x=x, y=y, name=name, legendgroup=name, showlegend=col == 1,
-                           line=dict(width=width, color=color)),
+                go.Scatter(x=x, y=shown, name=name, legendgroup=name, showlegend=col == 1,
+                           mode=mode, line=dict(width=width, color=color),
+                           marker=dict(size=7, color=color), customdata=text,
+                           hovertemplate=f"{name}: %{{customdata}}<extra></extra>"),
                 row=1, col=col,
             )
+    if has_zero:
+        for _, _, col in panels:
+            fig.add_hline(y=floor, line=dict(dash="dot", width=1, color=OBSERVED),
+                          row=1, col=col)
+        fig.add_annotation(text="0 · cota cumplida", showarrow=False, xref="x domain",
+                           yref="y", x=0.01, y=np.log10(floor), yshift=9, xanchor="left",
+                           font=dict(size=11, color=OBSERVED))
     if two and not lbfgs:
+        # In page coordinates: with a shared y axis, "x2/y2 domain" lands in panel 1.
+        lo, hi = fig.layout.xaxis2.domain
         fig.add_annotation(text="Empieza cuando termine Adam", showarrow=False,
-                           xref="x2 domain", yref="y2 domain", x=0.5, y=0.5,
+                           xref="paper", yref="paper", x=(lo + hi) / 2, y=0.5,
                            font=dict(color=OBSERVED))
         fig.update_xaxes(showticklabels=False, row=1, col=2)
     fig.update_yaxes(type="log", exponentformat="power")
@@ -268,7 +291,9 @@ def parameter_traces(trace, names, truth=None, phases=None) -> go.Figure:
         return _layout(go.Figure(), 200, title="Sin parámetros libres")
     cols = min(3, len(names))
     rows = int(np.ceil(len(names) / cols))
-    fig = make_subplots(rows=rows, cols=cols, subplot_titles=names,
+    import glossary
+
+    fig = make_subplots(rows=rows, cols=cols, subplot_titles=[glossary.label(n) for n in names],
                         vertical_spacing=0.12, horizontal_spacing=0.07)
     steps = [s for s, _ in trace]
     adam, lbfgs = _split_phases(steps, phases)
@@ -281,7 +306,8 @@ def parameter_traces(trace, names, truth=None, phases=None) -> go.Figure:
             fig.add_trace(
                 go.Scatter(x=[steps[i] for i in idx], y=[trace[i][1][name] for i in idx],
                            name=label, legendgroup=label, showlegend=k == 0,
-                           line=dict(width=2, color=color)),
+                           mode="lines" if len(idx) > 2 else "lines+markers",
+                           line=dict(width=2, color=color), marker=dict(size=6, color=color)),
                 row=r, col=c,
             )
         if truth is not None and name in truth:
@@ -290,7 +316,7 @@ def parameter_traces(trace, names, truth=None, phases=None) -> go.Figure:
         if lbfgs:
             fig.add_vline(x=steps[lbfgs[0]], line=dict(width=1, dash="dot", color=OBSERVED),
                           row=r, col=c)
-    title = "Problema inverso: parámetros físicos durante el entrenamiento"
+    title = "Problema inverso: valor estimado de cada parámetro físico durante el entrenamiento"
     if truth is not None:
         title += " (línea discontinua = valor real)"
     fig.update_xaxes(title="Iteración total", row=rows)
@@ -415,13 +441,15 @@ def latent_states(pinn, stint, phys: PhysicsConfig, horizon: int) -> go.Figure:
 
 
 def parameter_recovery_bars(rows) -> go.Figure:
-    names = [r[0] for r in rows]
+    import glossary
+
+    names = [glossary.PARAMS.get(r[0], (r[0],))[0] for r in rows]  # symbols: short axis labels
     fig = go.Figure(go.Bar(
         x=names, y=[r[3] for r in rows], marker=dict(color="#2a78d6"),
         text=[f"{r[3]:.1f}%" for r in rows], textposition="outside",
-        customdata=[[r[1], r[2]] for r in rows],
-        hovertemplate="%{x}<br>estimado %{customdata[0]:.4f}<br>real %{customdata[1]:.4f}"
-        "<br>error %{y:.1f}%<extra></extra>",
+        customdata=[[r[1], r[2], glossary.short(r[0])] for r in rows],
+        hovertemplate="%{x} · %{customdata[2]}<br>estimado %{customdata[0]:.4f}"
+        "<br>real %{customdata[1]:.4f}<br>error %{y:.1f}%<extra></extra>",
     ))
     fig.update_yaxes(title="Error relativo [%]", rangemode="tozero")
     fig = _layout(fig, 340, title="Recuperación de parámetros físicos (banco sintético)")
@@ -511,8 +539,11 @@ def race_grid(stints, models: dict, test_ids: set[str], labels: tuple[str, str],
         f"{labels[1] if s.stint_id in test_ids else labels[0]}"
         for s in stints
     ]
+    # The gap is a fixed ~70 px of a figure 250 px per row. A fraction of the
+    # height that ignores the row count broke past ~18 rows (a 64-stint
+    # synthetic race): plotly refuses a spacing above 1 / (rows - 1).
     fig = make_subplots(rows=rows, cols=cols, subplot_titles=titles,
-                        vertical_spacing=0.32 / max(rows, 1) + 0.04, horizontal_spacing=0.05)
+                        vertical_spacing=70 / (250 * rows + 60), horizontal_spacing=0.05)
     for k, s in enumerate(stints):
         r, c = k // cols + 1, k % cols + 1
         fig.add_trace(

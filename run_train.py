@@ -50,6 +50,12 @@ def parse_args() -> argparse.Namespace:
     )
     g.add_argument("--session", default="R")
     g.add_argument("--drivers", nargs="*", default=[], help="e.g. VER HAM LEC")
+    g.add_argument(
+        "--offline",
+        action="store_true",
+        help="use only races already downloaded (race library or FastF1 cache); "
+        "the others are skipped instead of downloaded",
+    )
 
     g = p.add_argument_group("training")
     g.add_argument("--adam", type=int, default=15000)
@@ -95,6 +101,7 @@ def build_config(args: argparse.Namespace) -> Config:
     cfg.data.gps = tuple(args.gp)
     cfg.data.session = args.session
     cfg.data.drivers = tuple(args.drivers)
+    cfg.data.offline_only = bool(getattr(args, "offline", False))
     # Temperature is not observable in real data: only the synthetic bench can
     # give the network a thermal reference.
     cfg.pinn.use_theta_proxy = args.source == "synthetic"
@@ -123,8 +130,12 @@ def build_config(args: argparse.Namespace) -> Config:
     return cfg
 
 
-def load_data(cfg: Config, args: argparse.Namespace):
-    """Synthetic bench, one real race, or several real races combined."""
+def load_data(cfg: Config, args: argparse.Namespace, progress=None):
+    """Synthetic bench, one real race, or several real races combined.
+
+    `progress`, a `data_fastf1.LoadProgress`, follows a real-data load race by
+    race (the interface draws it).
+    """
     if cfg.data.source == "synthetic":
         from tirepinn import data_synthetic
 
@@ -132,9 +143,9 @@ def load_data(cfg: Config, args: argparse.Namespace):
     from tirepinn import data_fastf1
 
     if len(args.gp) == 1:
-        data = data_fastf1.build_dataset(cfg.data, cfg.physics)
+        data = data_fastf1.build_one(cfg.data, cfg.physics, progress)
     else:
-        data = data_fastf1.build_multi_dataset(cfg.data, cfg.physics, args.gp)
+        data = data_fastf1.build_multi_dataset(cfg.data, cfg.physics, args.gp, progress=progress)
 
     if args.aggregate_context:
         data = aggregate_context_by_race(data, args.aggregate_context)
@@ -144,7 +155,10 @@ def load_data(cfg: Config, args: argparse.Namespace):
 
 def train_models(cfg: Config, args: argparse.Namespace, train, out: Path) -> dict:
     """Train the PINN and, unless disabled, fit the two baselines."""
+    from tirepinn.pinn import compute_device
+
     print("[1/4] Training the PINN ...")
+    print(f"      device: {compute_device()[1]}")
     t0 = time.perf_counter()
     pinn = TirePINN(cfg)
     pinn.build(train)

@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import pickle
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -36,8 +37,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from . import race_library
 from .config import COMPOUND_INDEX, DataConfig, PhysicsConfig
-from .dataset import Stint, StintDataset
+from .dataset import Stint, StintDataset, race_codes
+from .race_library import RaceLaps
 
 _G = 9.80665
 
@@ -51,6 +54,91 @@ def _require_fastf1():
             "`pip install -r requirements.txt` or use --source synthetic."
         ) from exc
     return fastf1
+
+
+# --------------------------------------------------------------------------
+# Following a long load
+# --------------------------------------------------------------------------
+class UnknownRace(RuntimeError):
+    """The name matches no race of the season, or several."""
+
+
+class NoDriverLaps(RuntimeError):
+    """The chosen drivers have no usable lap in this session (the session is fine)."""
+
+
+class NotDownloaded(RuntimeError):
+    """The race is not on disk and `offline_only` forbids downloading it."""
+
+
+class LoadCancelled(Exception):
+    """Raised by a progress hook to stop a load between two steps.
+
+    Races finished before the stop are already in the race library.
+    """
+
+
+class LoadProgress:
+    """Hooks to follow a load race by race; the defaults do nothing.
+
+    `step` reports what happens inside the current race, with the fraction of
+    that race done (0-1). Its `key` is one of "library" (read from the
+    library), "download" (FastF1 starts), "fastf1" (a FastF1 log line, in
+    `detail`), "telemetry" (`k` of `n` drivers done, latest `driver`) and
+    "save". A hook
+    may raise `LoadCancelled` to stop.
+    """
+
+    def race_start(self, gp: str, session: str, index: int, total: int) -> None:
+        pass
+
+    def step(self, key: str, fraction: float, **info) -> None:
+        pass
+
+    def race_done(self, gp: str, session: str, n_stints: int, origin: str, seconds: float) -> None:
+        """`origin`: "library" (nothing downloaded) or "download"."""
+
+    def race_failed(self, gp: str, session: str, error: str) -> None:
+        pass
+
+    def race_skipped(self, gp: str, session: str, reason: str) -> None:
+        """Not on disk while only downloaded races may be used."""
+
+    def race_duplicate(self, gp: str, session: str, same_as: str) -> None:
+        """`gp` names the same event as `same_as`, already in the list: not loaded twice."""
+
+
+_SILENT = LoadProgress()
+
+# How far into a download each FastF1 message is, roughly by the data volume
+# behind it: car telemetry and GPS positions are most of it. The rest of the
+# race (0.45-0.95) is processing the telemetry, driver by driver.
+_FASTF1_STAGES = (
+    # Most specific first: the first marker found in a message wins.
+    ("session info", 0.02), ("driver list", 0.03), ("timing app data", 0.10),
+    ("Processing timing", 0.12), ("timing data", 0.05), ("track status", 0.14),
+    ("session status", 0.15), ("race control", 0.16), ("lap count", 0.17),
+    ("Fetching car data", 0.18), ("Parsing car data", 0.30),
+    ("Fetching position data", 0.32), ("Parsing position data", 0.42),
+    ("weather", 0.44), ("Finished loading", 0.45),
+)
+
+
+class _ForwardFastF1(logging.Handler):
+    """Passes FastF1's own progress lines on to a `LoadProgress`."""
+
+    def __init__(self, progress: LoadProgress):
+        super().__init__(logging.INFO)
+        self.progress = progress
+        self.fraction = 0.0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        message = record.getMessage().strip()
+        for marker, fraction in _FASTF1_STAGES:
+            if marker.lower() in message.lower():
+                self.fraction = max(self.fraction, fraction)
+                break
+        self.progress.step("fastf1", self.fraction, detail=message)
 
 
 def _smooth(values: np.ndarray, window: int) -> np.ndarray:
@@ -239,7 +327,7 @@ class _Warnings(logging.Handler):
             self.messages.append(message)
 
 
-def load_session(cfg: DataConfig):
+def load_session(cfg: DataConfig, progress: LoadProgress | None = None, force: bool = False):
     """Download (or read from cache) the requested session.
 
     When FastF1 cannot download a session it only logs the reason and leaves
@@ -248,17 +336,92 @@ def load_session(cfg: DataConfig):
     So the load is checked here and the logged reason is raised instead.
     """
     fastf1 = _require_fastf1()
+    root = race_library.cache_root(cfg.cache_dir)
     # FastF1 refuses to use a cache directory that does not exist yet.
-    Path(cfg.cache_dir).mkdir(parents=True, exist_ok=True)
-    fastf1.Cache.enable_cache(cfg.cache_dir)
-    session = fastf1.get_session(cfg.year, cfg.gp, cfg.session)
+    root.mkdir(parents=True, exist_ok=True)
+    # `force` downloads everything again, over what is cached. Set every time,
+    # both ways, like offline mode below: FastF1 keeps it globally.
+    if hasattr(fastf1.Cache, "configure"):  # FastF1 >= 3.9
+        fastf1.Cache.configure(cache_dir=str(root), force_renew=force)
+    else:  # deprecated since 3.9, warns on 3.10
+        fastf1.Cache.enable_cache(str(root), force_renew=force)
+    # Set every time, both ways: the setting is global to FastF1.
+    fastf1.Cache.offline_mode(cfg.offline_only)
+    if not cfg.offline_only:
+        return _load(fastf1, cfg, progress)
+    try:
+        return _load(fastf1, cfg, progress)
+    except Exception as exc:
+        raise NotDownloaded(
+            f"{cfg.year} {cfg.gp} {cfg.session} is not downloaded, and only downloaded races "
+            "may be used (offline mode)"
+        ) from exc
+    finally:
+        fastf1.Cache.offline_mode(False)
+
+
+# Names that mean one event but match none, or several, by themselves.
+_EVENT_ALIASES = {
+    "great-britain": "British Grand Prix", "britain": "British Grand Prix",
+    "united-kingdom": "British Grand Prix", "uk": "British Grand Prix",
+    "spain": "Spanish Grand Prix", "italy": "Italian Grand Prix",
+    "usa": "United States Grand Prix", "united-states": "United States Grand Prix",
+    "cota": "United States Grand Prix", "brazil": "São Paulo Grand Prix",
+    "interlagos": "São Paulo Grand Prix", "mexico": "Mexico City Grand Prix",
+    "abu-dhabi": "Abu Dhabi Grand Prix", "yas-marina": "Abu Dhabi Grand Prix",
+}
+
+
+def resolve_event(schedule: pd.DataFrame, year: int, gp: str) -> int:
+    """The round of the season `gp` names, matched exactly, never guessed.
+
+    FastF1's own lookup is fuzzy and returns its closest match: with a
+    calendar that changed, "Imola" in 2026 silently gives Monza, and "Great
+    Britain" stops matching once the country is listed as "United Kingdom".
+    Here a name must equal an event's name (with or without "Grand Prix"), its
+    location, its official name, an alias above, or, failing those, its
+    country; no match or several is an error that lists the season's races.
+    """
+    wanted = race_library.slug(gp)
+    events = schedule[schedule["RoundNumber"] > 0]  # no pre-season testing
+
+    def names(row) -> set[str]:
+        event = str(row["EventName"])
+        return {race_library.slug(n) for n in (
+            event, event.replace("Grand Prix", ""), row.get("Location", ""),
+            row.get("OfficialEventName", ""))
+            if isinstance(n, str) and n}
+
+    alias = race_library.slug(_EVENT_ALIASES.get(wanted, ""))
+    tiers = (
+        [r for _, r in events.iterrows() if wanted in names(r)],
+        [r for _, r in events.iterrows() if alias and alias == race_library.slug(r["EventName"])],
+        [r for _, r in events.iterrows() if wanted == race_library.slug(r.get("Country", ""))],
+    )
+    for matches in tiers:
+        if len(matches) == 1:
+            return int(matches[0]["RoundNumber"])
+        if len(matches) > 1:
+            found = ", ".join(f"{r['EventName']} ({r['Location']})" for r in matches)
+            raise UnknownRace(f"'{gp}' matches several races of {year}: {found}. "
+                               "Use the city or the event name instead.")
+    season = ", ".join(f"{r['Location']}" for _, r in events.iterrows())
+    raise UnknownRace(f"There is no race called '{gp}' in {year}. That season's races: {season}")
+
+
+def _load(fastf1, cfg: DataConfig, progress: LoadProgress | None):
+    schedule = fastf1.get_event_schedule(cfg.year, include_testing=False)
+    session = fastf1.get_session(cfg.year, resolve_event(schedule, cfg.year, cfg.gp), cfg.session)
     collected = _Warnings()
+    forward = _ForwardFastF1(progress or _SILENT)
     logger = logging.getLogger("fastf1")
     logger.addHandler(collected)
+    logger.addHandler(forward)
     try:
         session.load(laps=True, telemetry=True, weather=True, messages=False)
     finally:
         logger.removeHandler(collected)
+        logger.removeHandler(forward)
     try:
         session.laps  # noqa: B018 -- raises if the laps never arrived
     except Exception as exc:
@@ -287,25 +450,327 @@ def _load_failure(cfg: DataConfig, messages: list[str]) -> str:
     )
 
 
-def build_dataset(cfg: DataConfig, phys: PhysicsConfig, session=None) -> StintDataset:
-    """Build the stint set from a FastF1 session.
+def build_dataset(
+    cfg: DataConfig, phys: PhysicsConfig, session=None, progress: LoadProgress | None = None
+) -> StintDataset:
+    """Build the stint set of one session.
 
     Four steps: per-lap features from telemetry, non-dimensionalisation,
     race-lap correction (fuel burn + track evolution), and assembly of stints.
+    The first, slow one comes from the race library when the session was used
+    before (see `race_laps`); the other three take seconds.
     """
-    session = session or load_session(cfg)
+    if session is not None:
+        record = extract_race_laps(cfg, session, progress)
+    else:
+        record = race_laps(cfg, progress)
+    return dataset_from_laps(record, cfg)
+
+
+# --------------------------------------------------------------------------
+# Step 1: raw per-lap features, once per session (the race library)
+# --------------------------------------------------------------------------
+def race_laps(
+    cfg: DataConfig, progress: LoadProgress | None = None, force: bool = False
+) -> RaceLaps:
+    """The session's per-lap table: from the library, or downloaded and processed once.
+
+    A library entry holds every driver and every set, so it serves any later
+    choice of drivers, filters or references without touching FastF1: no
+    download, no telemetry processing, no F1 TV account.
+
+    A session FastF1 only partly downloaded is completed: what is in its cache
+    is reused and only the missing feeds are fetched. `force` ignores both the
+    library and FastF1's cache and downloads the session again from scratch.
+    """
+    progress = progress or _SILENT
+    root = race_library.cache_root(cfg.cache_dir)
+    path = None if force else race_library.find(root, cfg.year, cfg.gp, cfg.session)
+    record = race_library.load(path) if path is not None else None
+    if record is not None and race_library.is_empty(record.summary()):
+        # Saved by an earlier version from a download that never arrived:
+        # worthless, so it is fetched again (or skipped when offline).
+        print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: the saved entry has no "
+              "telemetry, ignoring it")
+        record = None
+    missing = record.missing(cfg.drivers) if record is not None else []
+    if record is not None and not missing:
+        progress.step("library", 1.0)
+        print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: read from "
+              f"{path.relative_to(root)}, nothing downloaded")
+        return record
+    if missing:
+        print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: processing "
+              f"{', '.join(missing)} from the downloaded session (nothing to download)")
+    progress.step("download", 0.0)
+    try:
+        session = load_session(cfg, progress, force)
+        _check_complete(cfg, session, root)
+        if missing:
+            record = _add_drivers(record, cfg, session, missing, progress)
+        else:
+            record = extract_race_laps(cfg, session, progress, only=cfg.drivers)
+        if race_library.is_empty(record.summary()):
+            if record.processed is not None:  # the session is fine: those drivers are not
+                raise NoDriverLaps(f"{cfg.year} {cfg.gp} {cfg.session}: no lap with telemetry "
+                                   f"for {', '.join(cfg.drivers)}; choose other drivers")
+            raise RuntimeError(f"{cfg.year} {cfg.gp} {cfg.session}: FastF1 returned no lap "
+                               "with telemetry; nothing to save")
+    except (LoadCancelled, NotDownloaded, UnknownRace, NoDriverLaps):
+        raise  # stopped, offline, or a misspelt name: nothing went wrong with the race
+    except Exception as exc:
+        race_library.record_failure(root, cfg.year, cfg.gp, cfg.session, str(exc))
+        raise
+    progress.step("save", 0.97)
+    saved = race_library.save(record, root)
+    race_library.clear_failure(root, cfg.year, cfg.gp, cfg.session,
+                               record.event_name, record.location)
+    print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: saved to {saved.relative_to(root)}, "
+          "later trainings reuse it")
+    return record
+
+
+def _check_complete(cfg: DataConfig, session, root) -> None:
+    """Refuse a session FastF1 could not fully download.
+
+    FastF1 does not fail when a feed is missing (offline, no F1 TV account,
+    connection lost): it warns and returns a session without tires, telemetry
+    or positions, which would be processed into an empty entry and saved as if
+    it were complete. The feeds it actually has are the files in its cache.
+    """
+    raw = str(getattr(session, "api_path", "") or "").removeprefix("/static/")
+    folder = root / raw if raw else None
+    if folder is None or not folder.is_dir() or not any(folder.glob("*.ff1pkl")):
+        return  # no cache folder to judge by (not a regular FastF1 session)
+    missing = [f for f in race_library.CORE_FEEDS if not (folder / f"{f}.ff1pkl").exists()]
+    if not missing:
+        return
+    what = ", ".join(missing)
+    if cfg.offline_only:
+        raise NotDownloaded(f"{cfg.year} {cfg.gp} {cfg.session} is only partly downloaded "
+                            f"(missing: {what}), and only downloaded races may be used")
+    raise RuntimeError(f"Incomplete download of {cfg.year} {cfg.gp} {cfg.session}: FastF1 got no "
+                       f"{what}. Usual cause: no F1 TV account signed in, or the connection "
+                       "dropped. Sign in and use «Terminar de descargar».")
+
+
+def extract_race_laps(
+    cfg: DataConfig, session, progress: LoadProgress | None = None, only: Sequence[str] = ()
+) -> RaceLaps:
+    """Every clean lap of every driver (or of `only`), with its telemetry proxies.
+
+    The fresh-tire filter is deliberately not applied here but in
+    `dataset_from_laps`: that is what lets one download serve every later
+    setting. Laps on used sets are processed too, flagged by `fresh_tyre`.
+
+    FastF1 downloads a session whole, every car at once; what `only` saves is
+    the processing of the other drivers' telemetry, the slow part. They are
+    processed later, from FastF1's cache, if a training asks for them (see
+    `race_laps`). Lap times are kept for every driver: the race-lap
+    correction compares all the cars.
+    """
     laps = session.laps
     if laps is None or len(laps) == 0:
         raise RuntimeError("The session contains no loaded laps")
-
     total_laps = int(getattr(session, "total_laps", 0) or laps["LapNumber"].max())
-    drivers = list(cfg.drivers) if cfg.drivers else sorted(laps["Driver"].dropna().unique())
+    drivers = sorted(str(d) for d in laps["Driver"].dropna().unique())
+    # Drivers asked for but not in this session are ignored; with none left,
+    # everyone is processed, as before there was a choice.
+    todo = [d for d in drivers if d in set(only)] or drivers
+    any_set = replace(cfg, only_fresh_tyres=False)
+    records, rejected = _drivers_records(session, todo, any_set, progress or _SILENT)
 
-    df, rejected = _lap_features(laps, drivers, cfg, _track_temp_series(session))
+    timing = _lap_timing(laps, any_set)
+    event = getattr(session, "event", None)
+    date = getattr(session, "date", None)
+    api_path = str(getattr(session, "api_path", "") or "")
+    return RaceLaps(
+        year=int(cfg.year),
+        gp=cfg.gp,
+        session=cfg.session,
+        total_laps=total_laps,
+        drivers=drivers,
+        features=pd.DataFrame.from_records(records),
+        timing=timing,
+        rejected=rejected,
+        event_name=str(event["EventName"]) if event is not None else "",
+        location=str(event["Location"]) if event is not None else "",
+        date=date.strftime("%Y-%m-%d") if pd.notna(date) and hasattr(date, "strftime") else "",
+        raw_dir=api_path.removeprefix("/static/"),
+        processed=None if todo == drivers else todo,
+    )
+
+
+def _drivers_records(
+    session, drivers: Sequence[str], cfg: DataConfig, progress: LoadProgress
+) -> tuple[list[dict], dict[str, dict[str, int]]]:
+    """The processed laps of `drivers` and, per driver, why the others were dropped."""
+    results = _process_drivers(session, session.laps, list(drivers),
+                               _track_temp_series(session), cfg, progress)
+    records: list[dict] = []
+    rejected: dict[str, dict[str, int]] = {}
+    for driver in drivers:  # always in driver order, however the work was split
+        driver_records, driver_rejected = results[driver]
+        records += driver_records
+        if driver_rejected:
+            rejected[driver] = driver_rejected
+    return records, rejected
+
+
+def _add_drivers(
+    record: RaceLaps, cfg: DataConfig, session, drivers: Sequence[str], progress: LoadProgress
+) -> RaceLaps:
+    """`record` with the telemetry of `drivers` processed and added."""
+    any_set = replace(cfg, only_fresh_tyres=False)
+    records, rejected = _drivers_records(session, drivers, any_set, progress)
+    features = pd.concat([record.features, pd.DataFrame.from_records(records)],
+                         ignore_index=True)
+    if "driver" in features:
+        features = features.sort_values("driver", kind="stable").reset_index(drop=True)
+    done = set(record.processed or ()) | set(drivers)
+    return replace(
+        record,
+        features=features,
+        rejected={**record.rejected, **rejected},
+        processed=None if done >= set(record.drivers) else sorted(done),
+    )
+
+
+def _driver_laps(driver: str, laps, weather, cfg: DataConfig) -> tuple[list[dict], dict[str, int]]:
+    """One driver's clean laps with their telemetry proxies, and why the rest were dropped."""
+    records: list[dict] = []
+    rejected: dict[str, int] = {}
+    for _, lap in laps.iterrows():
+        reason = _rejection_reason(lap, cfg)
+        if reason:
+            rejected[reason] = rejected.get(reason, 0) + 1
+            continue
+        record = _lap_record(driver, lap, weather)
+        fresh = bool(lap.get("FreshTyre", True))
+        if record is None:
+            records.append({"driver": driver, "fresh_tyre": fresh, "has_telemetry": False})
+        else:
+            records.append({**record, "fresh_tyre": fresh, "has_telemetry": True})
+    return records, rejected
+
+
+def _workers(n_drivers: int) -> int:
+    """Processes for the telemetry: one per core, `TIREPINN_WORKERS` to override."""
+    import os
+
+    wanted = os.environ.get("TIREPINN_WORKERS", "").strip()
+    n = int(wanted) if wanted.isdigit() else (os.cpu_count() or 1)
+    return max(1, min(n, n_drivers, 16))
+
+
+def _process_drivers(session, laps, drivers, weather, cfg, progress: LoadProgress) -> dict:
+    """`_driver_laps` for every driver, in parallel processes when possible.
+
+    Processing the telemetry is pure CPU work in pandas, one driver
+    independent of the next, so it splits across cores. Each worker gets only
+    its driver's laps and telemetry (see `_driver_job`), never the session.
+    If processes cannot be used, the same work runs here, one driver at a time.
+    """
+    def report(done: int, driver: str) -> None:  # `done` drivers finished so far
+        progress.step("telemetry", 0.45 + 0.5 * done / len(drivers),
+                      driver=driver, k=done, n=len(drivers))
+
+    jobs = _driver_jobs(session, laps, drivers, weather, cfg)
+    n_workers = _workers(len(drivers))
+    if jobs is not None and n_workers > 1:
+        try:
+            return _run_parallel(jobs, n_workers, report)
+        except LoadCancelled:
+            raise
+        except Exception as exc:  # no processes on this system: do it here instead
+            print(f"  parallel processing unavailable ({type(exc).__name__}: {exc}); "
+                  "continuing on one core")
+
+    results = {}
+    for k, driver in enumerate(drivers):
+        report(k, driver)
+        results[driver] = _driver_laps(driver, laps[laps["Driver"] == driver], weather, cfg)
+    return results
+
+
+def _driver_jobs(session, laps, drivers, weather, cfg) -> dict | None:
+    """Per driver, the arguments of `_driver_job`, as plain picklable data.
+
+    None when the session is not a FastF1 one with telemetry loaded.
+    """
+    try:
+        car_data, pos_data, t0 = session.car_data, session.pos_data, session.t0_date
+    except Exception:
+        return None
+    jobs = {}
+    for driver in drivers:
+        own = pd.DataFrame(laps[laps["Driver"] == driver])
+        number = str(own["DriverNumber"].iloc[0]) if "DriverNumber" in own and len(own) else ""
+        car = pd.DataFrame(car_data[number]) if number in car_data else None
+        pos = pd.DataFrame(pos_data[number]) if number in pos_data else None
+        jobs[driver] = (driver, number, own, car, pos, t0, weather, cfg)
+    return jobs
+
+
+class _OneDriverSession:
+    """What FastF1's `Lap` and `Telemetry` read from a session, for one driver."""
+
+    def __init__(self, t0_date, number: str, car, pos):
+        self.t0_date = t0_date
+        self.car_data = {number: car} if car is not None else {}
+        self.pos_data = {number: pos} if pos is not None else {}
+
+
+def _driver_job(driver, number, laps_df, car_df, pos_df, t0_date, weather, cfg):
+    """Runs in a worker process: rebuilds the driver's FastF1 objects and processes them."""
+    import fastf1.core as fc
+
+    source = _OneDriverSession(t0_date, number, None, None)
+    if car_df is not None:
+        source.car_data[number] = fc.Telemetry(car_df, session=source, driver=number)
+    if pos_df is not None:
+        source.pos_data[number] = fc.Telemetry(pos_df, session=source, driver=number)
+    return _driver_laps(driver, fc.Laps(laps_df, session=source), weather, cfg)
+
+
+def _run_parallel(jobs: dict, n_workers: int, report) -> dict:
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    # Never "fork": the interface calls this from a thread, and forking a
+    # threaded process can deadlock. "forkserver" starts faster than "spawn".
+    method = "forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn"
+    results: dict = {}
+    pool = ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context(method))
+    try:
+        futures = {pool.submit(_driver_job, *args): driver for driver, args in jobs.items()}
+        report(0, f"{n_workers} processes in parallel")
+        for done, future in enumerate(as_completed(futures), 1):
+            driver = futures[future]
+            results[driver] = future.result()
+            report(done, driver)
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
+    return results
+
+
+def dataset_from_laps(record: RaceLaps, cfg: DataConfig) -> StintDataset:
+    """Steps 2-4 on a library entry: filters, normalisation, correction, stints."""
+    drivers = list(cfg.drivers) if cfg.drivers else list(record.drivers)
+    df, rejected = _select_laps(record, drivers, cfg)
     df = _add_normalised_context(df, cfg)
     # The race-lap effect is measured on every driver even when only a few are
     # kept: it is identified by comparing cars, and needs only lap times.
-    timing = _lap_timing(laps, cfg) if cfg.drivers else df
+    if cfg.drivers:
+        timing = record.timing
+        if cfg.only_fresh_tyres:
+            timing = timing[timing["fresh_tyre"].astype(bool)]
+        timing = timing.drop(columns="fresh_tyre").reset_index(drop=True)
+    else:
+        timing = df
+    total_laps = record.total_laps
     df["lap_time_corr"] = df["lap_time"] - _race_lap_correction(df, timing, cfg, total_laps)
 
     stints = []
@@ -335,35 +800,39 @@ def build_dataset(cfg: DataConfig, phys: PhysicsConfig, session=None) -> StintDa
     )
 
 
-# --------------------------------------------------------------------------
-# Step 1: raw per-lap features
-# --------------------------------------------------------------------------
-def _lap_features(
-    laps, drivers: Sequence[str], cfg: DataConfig, weather
+def _select_laps(
+    record: RaceLaps, drivers: Sequence[str], cfg: DataConfig
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-    """One row per lap that passes the quality filters, with its telemetry proxies.
+    """The laps of `drivers` that pass every filter, with the rejection counts.
 
-    Also returns how many laps each filter rejected: when a session yields
-    nothing, that count is the only way to tell which filter is to blame.
+    The counts are what tells, when a session yields nothing, which filter is to
+    blame. A lap on a used set counts as such even without telemetry, as it did
+    when the filter ran before the telemetry was fetched.
     """
-    records = []
     rejected: dict[str, int] = {}
     for driver in drivers:
-        for _, lap in laps[laps["Driver"] == driver].iterrows():
-            reason = _rejection_reason(lap, cfg)
-            record = None if reason else _lap_record(driver, lap, weather)
-            if record is None:
-                reason = reason or "no telemetry"
-                rejected[reason] = rejected.get(reason, 0) + 1
-                continue
-            records.append(record)
+        for reason, n in record.rejected.get(driver, {}).items():
+            rejected[reason] = rejected.get(reason, 0) + n
 
-    if not records:
+    feats = record.features
+    keep = pd.Series(dtype=bool)
+    if not feats.empty:
+        feats = feats[feats["driver"].isin(drivers)]
+        fresh = feats["fresh_tyre"].astype(bool)
+        used = ~fresh if cfg.only_fresh_tyres else pd.Series(False, index=feats.index)
+        no_tel = ~used & ~feats["has_telemetry"].astype(bool)
+        for reason, mask in (("used set", used), ("no telemetry", no_tel)):
+            if mask.any():
+                rejected[reason] = rejected.get(reason, 0) + int(mask.sum())
+        keep = ~used & ~no_tel
+
+    if not keep.any():
         raise RuntimeError(
             f"No lap survived the quality filters (rejected: {_describe(rejected)}). Try "
             "another session, more drivers, or relax `only_fresh_tyres`."
         )
-    return pd.DataFrame.from_records(records), rejected
+    df = feats[keep].drop(columns=["fresh_tyre", "has_telemetry"]).reset_index(drop=True)
+    return df.astype({"stint": int, "lap_number": int}), rejected
 
 
 def _describe(rejected: dict[str, int]) -> str:
@@ -374,7 +843,8 @@ def _lap_timing(laps, cfg: DataConfig) -> pd.DataFrame:
     """The clean laps of every driver, timing only, without telemetry.
 
     Enough to estimate the race-lap effect, and cheap: fetching and
-    differentiating telemetry is what makes a race take minutes.
+    differentiating telemetry is what makes a race take minutes. `fresh_tyre`
+    lets the fresh-tire filter be applied afterwards.
     """
     rows = []
     for _, lap in laps.iterrows():
@@ -387,9 +857,10 @@ def _lap_timing(laps, cfg: DataConfig) -> pd.DataFrame:
             "tyre_life": float(tyre_life) if pd.notna(tyre_life) else np.nan,
             "compound": str(lap.get("Compound", "MEDIUM")).upper(),
             "lap_time": float(lap["LapTime"].total_seconds()),
+            "fresh_tyre": bool(lap.get("FreshTyre", True)),
         })
     return pd.DataFrame.from_records(
-        rows, columns=["driver", "lap_number", "tyre_life", "compound", "lap_time"]
+        rows, columns=["driver", "lap_number", "tyre_life", "compound", "lap_time", "fresh_tyre"]
     )
 
 
@@ -419,12 +890,24 @@ def _rejection_reason(lap, cfg: DataConfig) -> str | None:
     return None
 
 
+def _lap_telemetry(lap):
+    """Car telemetry and GPS position of one lap, merged on one timebase.
+
+    This is `Lap.get_telemetry()` without its driver-ahead step, which is what
+    made processing slow: for every lap it slices and integrates the distance
+    of every other car, about a second per lap, a quarter of an hour per race.
+    Nothing here uses the car ahead; speed, position and time come out
+    identical, sample for sample, about 25 times faster.
+    """
+    pos = lap.get_pos_data(pad=1, pad_side="both")
+    car = lap.get_car_data(pad=1, pad_side="both")
+    return pos.merge_channels(car).slice_by_lap(lap, interpolate_edges=True)
+
+
 def _lap_record(driver: str, lap, weather) -> dict | None:
     """Features of one lap, or None if its telemetry is missing or unusable."""
     try:
-        # `iterrows` over a `Laps` object yields `Lap` objects, which already
-        # know how to fetch their own merged telemetry (car + GPS).
-        tel = lap.get_telemetry()
+        tel = _lap_telemetry(lap)
     except Exception:
         return None
     dynamics = _lap_dynamics(tel)
@@ -607,12 +1090,102 @@ def _dataset_cache_path(cfg: DataConfig, gps: Sequence[str]) -> Path:
     )
     digest = hashlib.sha1(key.encode()).hexdigest()[:12]
     return (
-        Path(cfg.cache_dir) / "datasets" / f"{cfg.year}-{cfg.session}-{len(gps)}races-{digest}.pkl"
+        race_library.cache_root(cfg.cache_dir) / "datasets" / f"{cfg.year}-{cfg.session}-{len(gps)}races-{digest}.pkl"
     )
 
 
+_SCHEDULES: dict[tuple, object] = {}
+
+
+def _schedule(cfg: DataConfig):
+    """FastF1's calendar of the season (from its cache when possible), or None."""
+    key = (cfg.year, cfg.cache_dir, cfg.offline_only)
+    if key not in _SCHEDULES:
+        try:
+            fastf1 = _require_fastf1()
+            root = race_library.cache_root(cfg.cache_dir)
+            root.mkdir(parents=True, exist_ok=True)
+            if hasattr(fastf1.Cache, "configure"):
+                fastf1.Cache.configure(cache_dir=str(root))
+            else:
+                fastf1.Cache.enable_cache(str(root))
+            fastf1.Cache.offline_mode(cfg.offline_only)
+            try:
+                _SCHEDULES[key] = fastf1.get_event_schedule(cfg.year, include_testing=False)
+            finally:
+                fastf1.Cache.offline_mode(False)
+        except Exception:
+            return None  # not cached and offline, or no connection: no deduplication
+    return _SCHEDULES[key]
+
+
+def _event_of(cfg: DataConfig, gp: str) -> str:
+    """The event a race name stands for ("Monza" and "Italian Grand Prix" alike)."""
+    root = race_library.cache_root(cfg.cache_dir)
+    wanted = race_library.slug(gp)
+    for _, meta in race_library._summaries(root, cfg.year):
+        names = {race_library.slug(meta.get(k) or "") for k in ("gp", "event_name", "location")}
+        if wanted in names and meta.get("event_name"):
+            return race_library.slug(meta["event_name"])
+    schedule = _schedule(cfg)
+    if schedule is not None:
+        try:
+            rnd = resolve_event(schedule, cfg.year, gp)
+            return race_library.slug(schedule[schedule["RoundNumber"] == rnd].iloc[0]["EventName"])
+        except Exception:
+            pass
+    return wanted
+
+
+def dedupe_races(cfg: DataConfig, gps: Sequence[str]) -> tuple[list[str], dict[str, str]]:
+    """The list without names for an event already in it, and which were dropped.
+
+    "Bahrain" and "Bahrain Grand Prix", or "Spain" and "Madrid" in 2026, are one
+    race: loaded twice it would count double in training and, in held-out mode,
+    sit on both sides of the split. The first name in the list is kept.
+    """
+    kept: dict[str, str] = {}  # event -> first name
+    unique, aliases = [], {}
+    for gp in dict.fromkeys(gps):
+        event = _event_of(cfg, gp)
+        if event in kept:
+            aliases[gp] = kept[event]
+        else:
+            kept[event] = gp
+            unique.append(gp)
+    return unique, aliases
+
+
+def build_one(
+    cfg: DataConfig, phys: PhysicsConfig, progress: LoadProgress | None = None
+) -> StintDataset:
+    """`build_dataset` for a single race, reported to `progress` like one of several."""
+    progress = progress or _SILENT
+    root = race_library.cache_root(cfg.cache_dir)
+    origin = "library" if race_library.find(root, cfg.year, cfg.gp, cfg.session) else "download"
+    progress.race_start(cfg.gp, cfg.session, 1, 1)
+    started = time.perf_counter()
+    try:
+        data = build_dataset(cfg, phys, progress=progress)
+    except LoadCancelled:
+        raise
+    except NotDownloaded as exc:
+        progress.race_skipped(cfg.gp, cfg.session, str(exc))
+        raise
+    except Exception as exc:
+        progress.race_failed(cfg.gp, cfg.session, str(exc))
+        raise
+    progress.race_done(cfg.gp, cfg.session, len(data.stints), origin,
+                       time.perf_counter() - started)
+    return data
+
+
 def build_multi_dataset(
-    cfg: DataConfig, phys: PhysicsConfig, gps: Sequence[str], use_cache: bool = True
+    cfg: DataConfig,
+    phys: PhysicsConfig,
+    gps: Sequence[str],
+    use_cache: bool = True,
+    progress: LoadProgress | None = None,
 ) -> StintDataset:
     """Combine several races into a single dataset.
 
@@ -626,38 +1199,72 @@ def build_multi_dataset(
     lap is fetched and differentiated individually. The assembled dataset is
     cached to disk so that retraining, or changing a network hyperparameter, does
     not pay that cost again.
+
+    Races are done one after another, each saved before the next starts: a
+    stopped or failed load keeps every race it finished. `progress` follows
+    it race by race.
     """
-    cache_path = _dataset_cache_path(cfg, gps)
+    progress = progress or _SILENT
+    codes = race_codes(gps)
+    unique, aliases = dedupe_races(cfg, gps)
+    for i, (gp, same_as) in enumerate(aliases.items(), 1):
+        print(f"  {gp}: same race as {same_as}, not loaded twice")
+        progress.race_start(gp, cfg.session, i, len(gps))
+        progress.race_duplicate(gp, cfg.session, same_as)
+    cache_path = _dataset_cache_path(cfg, unique)
     if use_cache and cache_path.exists():
         data = _read_pickle(cache_path)
         print(f"  [cache] {len(data)} stints read from {cache_path.name}")
+        for i, gp in enumerate(unique, 1):
+            prefix = f"{codes[gp]}-"
+            progress.race_start(gp, cfg.session, i, len(unique))
+            progress.race_done(gp, cfg.session,
+                               sum(s.stint_id.startswith(prefix) for s in data.stints),
+                               "library", 0.0)
+        data.meta.update(codes=codes, aliases=aliases)
         return data
+    gps = unique
 
     all_stints: list[Stint] = []
     sources, failures = [], []
 
     for i, gp in enumerate(gps, 1):
-        progress = f"  [{i}/{len(gps)}] {gp}"
+        label = f"  [{i}/{len(gps)}] {gp}"
         race_cfg = replace(cfg, gp=gp)
         race_cache = _dataset_cache_path(race_cfg, [gp])
+        progress.race_start(gp, cfg.session, i, len(gps))
+        started = time.perf_counter()
         if use_cache and race_cache.exists():
             part = _read_pickle(race_cache)
-            print(f"{progress}: {len(part.stints)} stints (cached)")
+            origin = "library"
+            print(f"{label}: {len(part.stints)} stints (cached)")
         else:
+            root = race_library.cache_root(cfg.cache_dir)
+            origin = "library" if race_library.find(root, cfg.year, gp, cfg.session) else "download"
             try:
-                part = build_dataset(race_cfg, phys)
+                part = build_dataset(race_cfg, phys, progress=progress)
+            except LoadCancelled:
+                raise
+            except NotDownloaded as exc:
+                failures.append(f"{gp}: {exc}")
+                print(f"{label}: skipped, not downloaded")
+                progress.race_skipped(gp, cfg.session, str(exc))
+                continue
             except Exception as exc:
                 failures.append(f"{gp}: {exc}")
-                print(f"{progress}: FAILED ({exc})")
+                print(f"{label}: FAILED ({exc})")
+                progress.race_failed(gp, cfg.session, str(exc))
                 continue
             if use_cache:
                 _write_pickle(part, race_cache)
-            print(f"{progress}: {len(part.stints)} stints")
+            print(f"{label}: {len(part.stints)} stints")
+        progress.race_done(gp, cfg.session, len(part.stints), origin,
+                           time.perf_counter() - started)
 
         # Prefix the race so stint ids stay unique across the season. A
         # one-race list shares its cache file with that race's own entry, which
         # then holds ids already prefixed: never prefix twice.
-        prefix = f"{gp[:3].upper()}-"
+        prefix = f"{codes[gp]}-"
         for stint in part.stints:
             if not stint.stint_id.startswith(prefix):
                 stint.stint_id = prefix + stint.stint_id
@@ -670,9 +1277,11 @@ def build_multi_dataset(
     data = StintDataset(
         stints=all_stints,
         source=" + ".join(sources),
-        meta={"races": list(gps), "failures": failures},
+        meta={"races": list(gps), "failures": failures, "codes": codes, "aliases": aliases},
     )
-    if use_cache:
+    # A race that failed (no connection, no F1 TV account...) must be retried
+    # next time, not frozen out by a combined entry that lacks it.
+    if use_cache and not failures:
         _write_pickle(data, cache_path)
     return data
 
@@ -701,6 +1310,7 @@ def build_practice_to_race(
     practice_sessions: Sequence[str] = ("FP1", "FP2", "FP3"),
     use_cache: bool = True,
     practice_fresh_only: bool = False,
+    progress: LoadProgress | None = None,
 ) -> tuple[StintDataset, StintDataset]:
     """Training stints from practice, test stints from the race of the same weekends.
 
@@ -735,7 +1345,7 @@ def build_practice_to_race(
             only_fresh_tyres=practice_fresh_only,
         )
         try:
-            part = build_multi_dataset(pcfg, phys, gps, use_cache)
+            part = build_multi_dataset(pcfg, phys, gps, use_cache, progress)
         except RuntimeError as exc:
             print(f"  {session}: no usable stints ({exc})")
             failures.append(f"{session}: {exc}")
@@ -749,7 +1359,7 @@ def build_practice_to_race(
         )
     train_stints = [s for part in train_parts for s in part.stints]
 
-    race = build_multi_dataset(replace(cfg, session="R"), phys, gps, use_cache)
+    race = build_multi_dataset(replace(cfg, session="R"), phys, gps, use_cache, progress)
     _tag_session(race, "R")
 
     by_race: dict[str, list[Stint]] = {}

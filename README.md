@@ -159,6 +159,21 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 ```
 
+That PyTorch is the CPU-only build, and training runs on the processor. With
+an **NVIDIA graphics card**, install the CUDA build instead (pick the command
+for your system at https://pytorch.org/get-started/locally/; for example):
+
+```bash
+pip uninstall -y torch
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+The last line must print `True`. DeepXDE then trains on the GPU by itself;
+the *Entrenamiento* tab and `run_train.py` say which device is in use.
+Integrated graphics (Intel, AMD) are never used: without CUDA everything runs
+on the CPU.
+
 DeepXDE needs to know its backend:
 
 ```bash
@@ -177,7 +192,7 @@ Everything below can also be done from a browser app, without the command line:
 python run_gui.py          # or: streamlit run gui/app.py
 ```
 
-It opens at `http://localhost:8501` with eight tabs. Light and dark themes live in
+It opens at `http://localhost:8501` with seven tabs. Light and dark themes live in
 `.streamlit/config.toml` and follow the system setting; switch them from the
 app menu (⋮ → Settings).
 
@@ -190,8 +205,7 @@ app menu (⋮ → Settings).
 | Resultados | a convergence diagnosis (short training, parameters pinned at their bounds, invented cliffs, worse than the linear baseline, ...), the metrics table, training-versus-test error per model, error and physical-violation charts, per-stint RMSE and the learned parameters (with ground-truth recovery on the synthetic bench) |
 | Carrera a carrera | pick a race and step through its stints one by one: every model's prediction and RMSE, the PINN's latent states, and a grid of the whole race |
 | Estrategia | move the conditions and compound and get the wear curve, the lap at which `d` reaches `d_crit`, remaining life, a compound comparison and the decision map |
-| Figuras | the six report PNGs of any trained model |
-| Modelos guardados | reopen any model under `outputs/` to use it in *Estrategia* without retraining |
+| Archivo | *Carreras descargadas*: the race library (see below): reuse races already on disk in a new training, or delete them; *Modelos guardados*: reopen any model under `outputs/` to use it in *Estrategia* without retraining; *Figuras*: the six report PNGs of any trained model |
 
 The sidebar exposes the same options as `run_train.py` (plus learning rate,
 network size, collocation points and the data-term weight). It runs the same
@@ -202,10 +216,15 @@ reopen it: `summary.json` (the table row), `traces.json` (the live curves and th
 log) and `run.pkl` (dataset, split, baselines and metrics). `run.pkl` is a
 pickle: only open folders the interface itself wrote.
 
-With FastF1 data, *Cómo evaluar* offers two splits:
+With FastF1 data, *Cómo evaluar* offers three splits:
 
 - **Stints al azar**: a random fraction of the stints of the chosen sessions is
-  held out, as on the command line.
+  held out, as on the command line. The test stints come from the same races
+  as the training ones, so this error is the optimistic one.
+- **Una carrera fuera**: train on every chosen race but one (*Carrera que se
+  predice*) and test on that one, which the model never sees. This is the
+  new-circuit test: the leave-one-race-out validation of the paper, one fold at
+  a time. It needs at least two races.
 - **Prácticas → carrera**: train on the practice sessions (all of FP1, FP2 and FP3
   by default; sessions a weekend lacks are skipped) and predict the race of the same weekends. A race stint only gives the model what
   is known before it is run: its compound, its length and the track
@@ -250,7 +269,43 @@ export F1_USERNAME="you@example.com"     # Windows: set F1_USERNAME=you@example.
 export F1_PASSWORD="..."                 # Windows: set F1_PASSWORD=...
 ```
 
-Races already downloaded into `cache/` keep loading without signing in.
+Races already downloaded keep loading without signing in.
+
+#### Race library: download once, train many times
+
+Each session is downloaded and processed **once**. What is kept, in
+`cache/laps/<year>/<race>-<session>.pkl`, is the per-lap table before any
+modelling choice: every clean lap of every driver with its telemetry proxies,
+used sets included. Drivers, minimum stint length, fresh-tire filter,
+evaluation mode, normalisation references and fuel correction are all applied
+afterwards, so any later training on those races loads them in seconds,
+offline and without an F1 TV account, whatever its settings.
+
+FastF1 downloads a session whole, every car at once, so choosing a few
+drivers does not make the download smaller. It does skip processing the
+other drivers' telemetry, which is the slow part: the entry is saved for
+those drivers only, and a later training that asks for others processes
+them from the files already on disk, without downloading again. *Terminar de
+descargar* in the library completes such an entry with every driver.
+
+- In the interface, **🗄️ Archivo → Carreras descargadas** lists what is on disk;
+  select rows and press *Usar para entrenar* to put them in the sidebar, or
+  delete them. The sidebar also says which of the chosen races are already
+  downloaded.
+- From the terminal: `PYTHONPATH=src python -m tirepinn.race_library` lists them.
+- To train **only on what is already on disk**, switch on *Solo carreras ya
+  descargadas* in the sidebar (command line: `--offline`). The race picker then
+  offers only the downloaded races of the season, FastF1 runs in offline mode
+  (no internet, no F1 TV account), and a race that is not on disk is skipped
+  instead of downloaded. Switched off, any race can be chosen and the missing
+  ones are downloaded, one after another, each saved before the next starts.
+- `cache/` sits at the project root wherever the program is started from. Set
+  `TIREPINN_CACHE` to keep it elsewhere (another disk, or one cache shared by
+  several copies of the project); copying the folder moves the library to
+  another computer.
+- Sessions FastF1 downloaded before the library existed appear as *Solo
+  descargada*: the first use processes their telemetry (minutes) without
+  downloading them again.
 
 Inference and latency measurement with a trained model:
 
@@ -760,6 +815,7 @@ src/tirepinn/
   dataset.py         Stint / StintDataset, splitting, domain bounds
   data_synthetic.py  test bench with known ground truth
   data_fastf1.py     real telemetry and feature engineering
+  race_library.py    downloaded races, processed once and reused by every training
   baselines.py       classic linear and LSTM
   evaluate.py        metrics
   plots.py           figures

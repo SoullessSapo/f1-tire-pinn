@@ -1102,6 +1102,7 @@ src/tirepinn/
   dataset.py         Stint / StintDataset, partición, dominio
   data_synthetic.py  banco de pruebas con verdad conocida
   data_fastf1.py     telemetría real e ingeniería de características
+  race_library.py    carreras descargadas: se procesan una vez y las reutiliza cualquier entrenamiento
   baselines.py       lineal clásico y LSTM
   evaluate.py        métricas
   plots.py           figuras
