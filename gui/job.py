@@ -549,7 +549,8 @@ class Job(threading.Thread):
         self._set_stage(f"Entrenando la PINN con Adam ({cfg.pinn.adam_iters:,} iteraciones; luego L-BFGS {cfg.pinn.lbfgs_iters:,})", 0.08)
         from tirepinn.pinn import compute_device
 
-        self.log(f"Dispositivo de cálculo: {compute_device()[1]}")
+        where = next(pinn.net.parameters()).device  # where the network really is
+        self.log(f"Dispositivo de cálculo: {compute_device()[1]} · red en «{where}»")
         self.train_started = time.time()
         pinn.train(out, callbacks=[_PINNProgress(self, pinn)])
         models = {"PINN": pinn}

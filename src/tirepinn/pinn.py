@@ -79,6 +79,18 @@ from .physics import (
 )
 
 
+def model_device() -> torch.device:
+    """The device the PINN is built, trained and evaluated on.
+
+    Chosen here, explicitly, rather than left to DeepXDE: DeepXDE calls
+    `torch.set_default_device("cuda")` when it is imported, and PyTorch keeps
+    that setting **per thread**. The interface trains in a worker thread, which
+    therefore stayed on the CPU while the GPU sat idle. Wrapping the model's
+    work in `with model_device():` puts it on the GPU from any thread.
+    """
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
 def compute_device() -> tuple[str, str]:
     """Where the network trains: ("gpu" | "cpu", a line saying so and, for CPU, why).
 
@@ -380,27 +392,28 @@ class TirePINN:
 
     def build(self, data: StintDataset) -> None:
         """Assemble geometry, observation conditions, network and model."""
-        cfg, phys = self.cfg, self.cfg.physics
-        dde.config.set_random_seed(cfg.pinn.seed)
-        if cfg.pinn.float64:
-            dde.config.set_default_float("float64")
+        with model_device():
+            cfg, phys = self.cfg, self.cfg.physics
+            dde.config.set_random_seed(cfg.pinn.seed)
+            if cfg.pinn.float64:
+                dde.config.set_default_float("float64")
 
-        self._init_variables()
+            self._init_variables()
 
-        lows, highs = input_bounds(data, phys)
-        self._bounds = (lows, highs)
-        x_obs = data.inputs(phys)
+            lows, highs = input_bounds(data, phys)
+            self._bounds = (lows, highs)
+            x_obs = data.inputs(phys)
 
-        pde_data = dde.data.PDE(
-            dde.geometry.Hypercube(lows, highs),
-            self._pde,
-            self._observation_conditions(data, x_obs),
-            num_domain=cfg.pinn.num_domain,
-            num_boundary=0,
-            anchors=np.vstack([self._collocation_anchors(data), x_obs]),
-        )
-        self.net = self._make_network(cfg.pinn.hidden, cfg.pinn.activation)
-        self.model = dde.Model(pde_data, self.net)
+            pde_data = dde.data.PDE(
+                dde.geometry.Hypercube(lows, highs),
+                self._pde,
+                self._observation_conditions(data, x_obs),
+                num_domain=cfg.pinn.num_domain,
+                num_boundary=0,
+                anchors=np.vstack([self._collocation_anchors(data), x_obs]),
+            )
+            self.net = self._make_network(cfg.pinn.hidden, cfg.pinn.activation)
+            self.model = dde.Model(pde_data, self.net)
 
     def _observation_conditions(self, data: StintDataset, x_obs: np.ndarray) -> list:
         """Data terms of the loss: measured pace loss, plus the optional thermal proxy."""
@@ -460,6 +473,13 @@ class TirePINN:
         )
         all_callbacks = [var_cb, *(callbacks or [])]
 
+        with model_device():
+            self._train_phases(cfg, weights, all_callbacks)
+
+        self.loss_history = self.model.losshistory
+        self._read_variable_history(var_file)
+
+    def _train_phases(self, cfg, weights, all_callbacks) -> None:
         # Phase 1: Adam explores.
         self.model.compile(
             "adam",
@@ -490,9 +510,6 @@ class TirePINN:
                 external_trainable_variables=self.trainable_variables,
             )
             self.model.train(display_every=cfg.display_every, callbacks=all_callbacks)
-
-        self.loss_history = self.model.losshistory
-        self._read_variable_history(var_file)
 
     def _read_variable_history(self, path: str) -> None:
         """Recover the physical-parameter trace, to plot its convergence.
@@ -541,7 +558,8 @@ class TirePINN:
         """
         x = np.asarray(x, dtype=self._dtype()).reshape(-1, INPUT_DIM)
         if self.model is not None:
-            y = self.model.predict(x)
+            with model_device():
+                y = self.model.predict(x)
         elif self.net is not None:
             y = self.forward_numpy(x)
         else:
@@ -607,13 +625,13 @@ class TirePINN:
             payload = json.load(fh)
 
         obj = cls(cfg)
-        obj._init_variables()
-        with torch.no_grad():
-            for name, value in payload["params"].items():
-                if name in obj._raw_vars:
-                    obj._raw_vars[name].fill_(_to_raw(name, value, cfg.physics))
-
-        obj.net = obj._make_network(payload["hidden"], payload["activation"])
+        with model_device():
+            obj._init_variables()
+            with torch.no_grad():
+                for name, value in payload["params"].items():
+                    if name in obj._raw_vars:
+                        obj._raw_vars[name].fill_(_to_raw(name, value, cfg.physics))
+            obj.net = obj._make_network(payload["hidden"], payload["activation"])
         obj.net.load_state_dict(torch.load(out_dir / "pinn_weights.pt", map_location="cpu"))
         obj.net.eval()
         obj._bounds = payload.get("bounds")
@@ -624,6 +642,8 @@ class TirePINN:
 
         This is the path an inference service would take: just the network.
         """
+        device = next(self.net.parameters()).device  # wherever it was built
         with torch.no_grad():
-            t = torch.as_tensor(np.asarray(x, dtype=self._dtype()).reshape(-1, INPUT_DIM))
+            t = torch.as_tensor(np.asarray(x, dtype=self._dtype()).reshape(-1, INPUT_DIM),
+                                device=device)
             return self.net(t).cpu().numpy()
