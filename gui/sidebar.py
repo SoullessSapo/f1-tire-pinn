@@ -17,7 +17,7 @@ PRESETS = {
 }
 CIRCUITS = [
     "Bahrain", "Saudi Arabia", "Australia", "Japan", "China", "Miami", "Imola", "Monaco",
-    "Canada", "Spain", "Austria", "Great Britain", "Hungary", "Belgium", "Netherlands",
+    "Canada", "Spain", "Madrid", "Barcelona", "Austria", "Great Britain", "Hungary", "Belgium", "Netherlands",
     "Monza", "Azerbaijan", "Singapore", "Austin", "Mexico", "Brazil", "Las Vegas", "Qatar",
     "Abu Dhabi",
 ]

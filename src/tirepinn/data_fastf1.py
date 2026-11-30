@@ -346,8 +346,58 @@ def load_session(cfg: DataConfig, progress: LoadProgress | None = None):
         fastf1.Cache.offline_mode(False)
 
 
+# Names that mean one event but match none, or several, by themselves.
+_EVENT_ALIASES = {
+    "great-britain": "British Grand Prix", "britain": "British Grand Prix",
+    "united-kingdom": "British Grand Prix", "uk": "British Grand Prix",
+    "spain": "Spanish Grand Prix", "italy": "Italian Grand Prix",
+    "usa": "United States Grand Prix", "united-states": "United States Grand Prix",
+    "cota": "United States Grand Prix", "brazil": "São Paulo Grand Prix",
+    "interlagos": "São Paulo Grand Prix", "mexico": "Mexico City Grand Prix",
+    "abu-dhabi": "Abu Dhabi Grand Prix", "yas-marina": "Abu Dhabi Grand Prix",
+}
+
+
+def resolve_event(schedule: pd.DataFrame, year: int, gp: str) -> int:
+    """The round of the season `gp` names, matched exactly, never guessed.
+
+    FastF1's own lookup is fuzzy and returns its closest match: with a
+    calendar that changed, "Imola" in 2026 silently gives Monza, and "Great
+    Britain" stops matching once the country is listed as "United Kingdom".
+    Here a name must equal an event's name (with or without "Grand Prix"), its
+    location, its official name, an alias above, or, failing those, its
+    country; no match or several is an error that lists the season's races.
+    """
+    wanted = race_library.slug(gp)
+    events = schedule[schedule["RoundNumber"] > 0]  # no pre-season testing
+
+    def names(row) -> set[str]:
+        event = str(row["EventName"])
+        return {race_library.slug(n) for n in (
+            event, event.replace("Grand Prix", ""), row.get("Location", ""),
+            row.get("OfficialEventName", ""))
+            if isinstance(n, str) and n}
+
+    alias = race_library.slug(_EVENT_ALIASES.get(wanted, ""))
+    tiers = (
+        [r for _, r in events.iterrows() if wanted in names(r)],
+        [r for _, r in events.iterrows() if alias and alias == race_library.slug(r["EventName"])],
+        [r for _, r in events.iterrows() if wanted == race_library.slug(r.get("Country", ""))],
+    )
+    for matches in tiers:
+        if len(matches) == 1:
+            return int(matches[0]["RoundNumber"])
+        if len(matches) > 1:
+            found = ", ".join(f"{r['EventName']} ({r['Location']})" for r in matches)
+            raise RuntimeError(f"'{gp}' matches several races of {year}: {found}. "
+                               "Use the city or the event name instead.")
+    season = ", ".join(f"{r['Location']}" for _, r in events.iterrows())
+    raise RuntimeError(f"There is no race called '{gp}' in {year}. That season's races: {season}")
+
+
 def _load(fastf1, cfg: DataConfig, progress: LoadProgress | None):
-    session = fastf1.get_session(cfg.year, cfg.gp, cfg.session)
+    schedule = fastf1.get_event_schedule(cfg.year, include_testing=False)
+    session = fastf1.get_session(cfg.year, resolve_event(schedule, cfg.year, cfg.gp), cfg.session)
     collected = _Warnings()
     forward = _ForwardFastF1(progress or _SILENT)
     logger = logging.getLogger("fastf1")
