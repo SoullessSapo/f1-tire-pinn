@@ -39,6 +39,9 @@ def _state(r: dict) -> str:
     cov = race_library.coverage(r)
     if cov is not None and cov < race_library.MIN_TELEMETRY_COVERAGE:
         return f"⚠️ Lista, pero con telemetría en solo el {cov:.0%} de las vueltas"
+    if race_library.is_partial(r):
+        return (f"✅ Lista para {r['processed']} de {r['drivers']} pilotos: los demás se "
+                "procesan cuando los pidas, sin descargar")
     return "✅ Lista"
 
 
@@ -86,7 +89,8 @@ def _delete(rows: list[dict]) -> None:
 
 def _to_finish(rows: list[dict]) -> list[dict]:
     """Downloads that did not end: what is there is kept, the rest is fetched."""
-    return [r for r in rows if r["status"] != "ready" or race_library.is_empty(r)]
+    return [r for r in rows if r["status"] != "ready" or race_library.is_empty(r)
+            or race_library.is_partial(r)]
 
 
 def _to_redo(rows: list[dict]) -> list[dict]:
@@ -145,7 +149,9 @@ def render() -> None:
         "Evento": r.get("event_name") or "",
         "Fecha": r.get("date") or "",
         "Vueltas limpias": "—" if r.get("laps") is None else str(r["laps"]),
-        "Pilotos": "—" if r.get("drivers") is None else str(r["drivers"]),
+        "Pilotos": "—" if r.get("drivers") is None else (
+            f"{r['processed']} de {r['drivers']}" if race_library.is_partial(r)
+            else str(r["drivers"])),
         "Estado": _state(r),
         "Tamaño": human_size(r["size"]),
     } for r in shown])
@@ -173,7 +179,8 @@ def render() -> None:
         f"⬇️ Terminar de descargar ({len(finish)})" if finish else "⬇️ Terminar de descargar",
         disabled=not finish or busy(), width="stretch", on_click=_fetch, args=(finish, False),
         help="Para las descargas que se cortaron o sin procesar: se conserva lo que ya está "
-             "en disco, se descarga solo lo que falta y se procesa. Las ✅ listas no se tocan.",
+             "en disco, se descarga solo lo que falta y se procesa. En las listas solo para "
+             "algunos pilotos, procesa los demás sin descargar nada. Las ✅ completas no se tocan.",
     )
     with c3.popover(
         f"🔄 Volver a descargar de cero ({len(redo)})" if redo else "🔄 Volver a descargar de cero",

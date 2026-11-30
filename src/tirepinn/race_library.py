@@ -112,6 +112,10 @@ class RaceLaps:
     location: str = ""      # e.g. "Monza"
     date: str = ""          # session date, YYYY-MM-DD
     raw_dir: str = ""       # FastF1's raw cache folder, relative to the cache root
+    # Drivers whose telemetry is in `features`; None = all of `drivers`. A
+    # training on a few drivers processes only theirs; the rest are processed
+    # from FastF1's cache, without downloading, the first time they are asked for.
+    processed: list[str] | None = None
     created: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M"))
 
     @property
@@ -119,12 +123,20 @@ class RaceLaps:
         """Every name this session can be asked for by."""
         return {slug(n) for n in (self.gp, self.event_name, self.location) if n}
 
+    def missing(self, wanted) -> list[str]:
+        """Drivers of `wanted` (all when empty) in this session but not yet processed."""
+        if self.processed is None:
+            return []
+        done = set(self.processed)
+        return [d for d in (list(wanted) or self.drivers) if d in self.drivers and d not in done]
+
     def summary(self) -> dict:
         return {
             "version": LAPS_VERSION, "year": self.year, "gp": self.gp, "session": self.session,
             "event_name": self.event_name, "location": self.location, "date": self.date,
             "raw_dir": self.raw_dir, "created": self.created, "total_laps": self.total_laps,
             "drivers": len(self.drivers),
+            "processed": len(self.drivers if self.processed is None else self.processed),
             "laps": int(self.features["has_telemetry"].sum()) if len(self.features) else 0,
             "clean_laps": len(self.features),
         }
@@ -273,6 +285,11 @@ def entries(root: Path) -> list[dict]:
 def is_empty(meta: dict) -> bool:
     """A processed entry without a single lap of telemetry: a download that never was."""
     return meta.get("laps", 0) == 0
+
+
+def is_partial(meta: dict) -> bool:
+    """A processed entry with the telemetry of only some of its drivers."""
+    return meta.get("processed", meta.get("drivers")) != meta.get("drivers")
 
 
 def has_problem(row: dict) -> bool:

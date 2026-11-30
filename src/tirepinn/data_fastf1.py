@@ -63,6 +63,10 @@ class UnknownRace(RuntimeError):
     """The name matches no race of the season, or several."""
 
 
+class NoDriverLaps(RuntimeError):
+    """The chosen drivers have no usable lap in this session (the session is fine)."""
+
+
 class NotDownloaded(RuntimeError):
     """The race is not on disk and `offline_only` forbids downloading it."""
 
@@ -489,20 +493,30 @@ def race_laps(
         print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: the saved entry has no "
               "telemetry, ignoring it")
         record = None
-    if record is not None:
+    missing = record.missing(cfg.drivers) if record is not None else []
+    if record is not None and not missing:
         progress.step("library", 1.0)
         print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: read from "
               f"{path.relative_to(root)}, nothing downloaded")
         return record
+    if missing:
+        print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: processing "
+              f"{', '.join(missing)} from the downloaded session (nothing to download)")
     progress.step("download", 0.0)
     try:
         session = load_session(cfg, progress, force)
         _check_complete(cfg, session, root)
-        record = extract_race_laps(cfg, session, progress)
+        if missing:
+            record = _add_drivers(record, cfg, session, missing, progress)
+        else:
+            record = extract_race_laps(cfg, session, progress, only=cfg.drivers)
         if race_library.is_empty(record.summary()):
+            if record.processed is not None:  # the session is fine: those drivers are not
+                raise NoDriverLaps(f"{cfg.year} {cfg.gp} {cfg.session}: no lap with telemetry "
+                                   f"for {', '.join(cfg.drivers)}; choose other drivers")
             raise RuntimeError(f"{cfg.year} {cfg.gp} {cfg.session}: FastF1 returned no lap "
                                "with telemetry; nothing to save")
-    except (LoadCancelled, NotDownloaded, UnknownRace):
+    except (LoadCancelled, NotDownloaded, UnknownRace, NoDriverLaps):
         raise  # stopped, offline, or a misspelt name: nothing went wrong with the race
     except Exception as exc:
         race_library.record_failure(root, cfg.year, cfg.gp, cfg.session, str(exc))
@@ -541,32 +555,30 @@ def _check_complete(cfg: DataConfig, session, root) -> None:
 
 
 def extract_race_laps(
-    cfg: DataConfig, session, progress: LoadProgress | None = None
+    cfg: DataConfig, session, progress: LoadProgress | None = None, only: Sequence[str] = ()
 ) -> RaceLaps:
-    """Every clean lap of every driver, with its telemetry proxies.
+    """Every clean lap of every driver (or of `only`), with its telemetry proxies.
 
-    The fresh-tire filter and the choice of drivers are deliberately not
-    applied here but in `dataset_from_laps`: that is what lets one download
-    serve every later setting. Laps on used sets are processed too, flagged
-    by `fresh_tyre`.
+    The fresh-tire filter is deliberately not applied here but in
+    `dataset_from_laps`: that is what lets one download serve every later
+    setting. Laps on used sets are processed too, flagged by `fresh_tyre`.
+
+    FastF1 downloads a session whole, every car at once; what `only` saves is
+    the processing of the other drivers' telemetry, the slow part. They are
+    processed later, from FastF1's cache, if a training asks for them (see
+    `race_laps`). Lap times are kept for every driver: the race-lap
+    correction compares all the cars.
     """
     laps = session.laps
     if laps is None or len(laps) == 0:
         raise RuntimeError("The session contains no loaded laps")
     total_laps = int(getattr(session, "total_laps", 0) or laps["LapNumber"].max())
     drivers = sorted(str(d) for d in laps["Driver"].dropna().unique())
-    weather = _track_temp_series(session)
+    # Drivers asked for but not in this session are ignored; with none left,
+    # everyone is processed, as before there was a choice.
+    todo = [d for d in drivers if d in set(only)] or drivers
     any_set = replace(cfg, only_fresh_tyres=False)
-    progress = progress or _SILENT
-
-    results = _process_drivers(session, laps, drivers, weather, any_set, progress)
-    records: list[dict] = []
-    rejected: dict[str, dict[str, int]] = {}
-    for driver in drivers:  # always in driver order, however the work was split
-        driver_records, driver_rejected = results[driver]
-        records += driver_records
-        if driver_rejected:
-            rejected[driver] = driver_rejected
+    records, rejected = _drivers_records(session, todo, any_set, progress or _SILENT)
 
     timing = _lap_timing(laps, any_set)
     event = getattr(session, "event", None)
@@ -585,6 +597,42 @@ def extract_race_laps(
         location=str(event["Location"]) if event is not None else "",
         date=date.strftime("%Y-%m-%d") if pd.notna(date) and hasattr(date, "strftime") else "",
         raw_dir=api_path.removeprefix("/static/"),
+        processed=None if todo == drivers else todo,
+    )
+
+
+def _drivers_records(
+    session, drivers: Sequence[str], cfg: DataConfig, progress: LoadProgress
+) -> tuple[list[dict], dict[str, dict[str, int]]]:
+    """The processed laps of `drivers` and, per driver, why the others were dropped."""
+    results = _process_drivers(session, session.laps, list(drivers),
+                               _track_temp_series(session), cfg, progress)
+    records: list[dict] = []
+    rejected: dict[str, dict[str, int]] = {}
+    for driver in drivers:  # always in driver order, however the work was split
+        driver_records, driver_rejected = results[driver]
+        records += driver_records
+        if driver_rejected:
+            rejected[driver] = driver_rejected
+    return records, rejected
+
+
+def _add_drivers(
+    record: RaceLaps, cfg: DataConfig, session, drivers: Sequence[str], progress: LoadProgress
+) -> RaceLaps:
+    """`record` with the telemetry of `drivers` processed and added."""
+    any_set = replace(cfg, only_fresh_tyres=False)
+    records, rejected = _drivers_records(session, drivers, any_set, progress)
+    features = pd.concat([record.features, pd.DataFrame.from_records(records)],
+                         ignore_index=True)
+    if "driver" in features:
+        features = features.sort_values("driver", kind="stable").reset_index(drop=True)
+    done = set(record.processed or ()) | set(drivers)
+    return replace(
+        record,
+        features=features,
+        rejected={**record.rejected, **rejected},
+        processed=None if done >= set(record.drivers) else sorted(done),
     )
 
 

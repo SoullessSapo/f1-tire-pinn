@@ -281,6 +281,13 @@ evaluation mode, normalisation references and fuel correction are all applied
 afterwards, so any later training on those races loads them in seconds,
 offline and without an F1 TV account, whatever its settings.
 
+FastF1 downloads a session whole, every car at once, so choosing a few
+drivers does not make the download smaller. It does skip processing the
+other drivers' telemetry, which is the slow part: the entry is saved for
+those drivers only, and a later training that asks for others processes
+them from the files already on disk, without downloading again. *Terminar de
+descargar* in the library completes such an entry with every driver.
+
 - In the interface, **🗄️ Archivo → Carreras descargadas** lists what is on disk;
   select rows and press *Usar para entrenar* to put them in the sidebar, or
   delete them. The sidebar also says which of the chosen races are already
