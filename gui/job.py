@@ -327,13 +327,19 @@ class _DataProgress(LoadProgress):
 
 
 class Job(threading.Thread):
-    """One unit of background work: `kind` is "data" or "train"."""
+    """One unit of background work: `kind` is "data", "train" or "fetch".
 
-    def __init__(self, kind: str, settings: Settings, cached_data=None):
+    "fetch" downloads library sessions (`targets`) without loading them for
+    training: to complete an interrupted download or redo one from scratch.
+    """
+
+    def __init__(self, kind: str, settings: Settings, cached_data=None,
+                 targets: list[dict] | None = None):
         super().__init__(daemon=True)
         self.kind = kind
         self.settings = settings
         self.cached_data = cached_data  # (key, dataset) from an earlier load
+        self.targets = targets or []  # "fetch": dicts with year, gp, session, force
 
         self.stage = "En cola"
         self.progress = 0.0
@@ -404,6 +410,8 @@ class Job(threading.Thread):
         try:
             if self.kind == "data":
                 self._load_data()
+            elif self.kind == "fetch":
+                self._fetch()
             else:
                 self._train()
             self._set_stage("Detenido por el usuario" if self._stopped() else "Terminado", 1.0)
@@ -460,6 +468,40 @@ class Job(threading.Thread):
         self.log(data.describe())
         self.data = data
         return data
+
+    def _fetch(self) -> None:
+        """Download each target, one after another, into the race library."""
+        from tirepinn import data_fastf1
+        from tirepinn.config import DataConfig
+
+        plan = [(f"{t['gp']} {t['year']}", t["session"]) for t in self.targets]
+        redo = sum(t["force"] for t in self.targets)
+        self._set_stage(f"Descargando {len(plan)} sesiones"
+                        + (f" ({redo} desde cero)" if redo else ""), 0.02)
+        self.data_progress = 0.0
+        self.loading_data = True
+        progress = _DataProgress(self, plan)
+        out = _LiveLog(self)
+        for i, (t, (label, session)) in enumerate(zip(self.targets, plan, strict=True), 1):
+            progress.race_start(label, session, i, len(plan))
+            cfg = DataConfig(year=int(t["year"]), gp=t["gp"], session=session)
+            started = time.time()
+            try:
+                with redirect_stdout(out):
+                    record = data_fastf1.race_laps(cfg, progress, force=t["force"])
+            except LoadCancelled:
+                raise
+            except Exception as exc:
+                progress.race_failed(label, session, str(exc))
+                continue
+            finally:
+                out.flush()
+            try:  # stints with the default settings, as a sanity count
+                n_stints = len(data_fastf1.dataset_from_laps(record, cfg).stints)
+            except Exception:
+                n_stints = 0
+            progress.race_done(label, session, n_stints, "download", time.time() - started)
+        self.loading_data = False
 
     def _train(self) -> None:
         import history  # imports this module, so only once it is loaded

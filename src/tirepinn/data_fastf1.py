@@ -59,6 +59,10 @@ def _require_fastf1():
 # --------------------------------------------------------------------------
 # Following a long load
 # --------------------------------------------------------------------------
+class UnknownRace(RuntimeError):
+    """The name matches no race of the season, or several."""
+
+
 class NotDownloaded(RuntimeError):
     """The race is not on disk and `offline_only` forbids downloading it."""
 
@@ -316,7 +320,7 @@ class _Warnings(logging.Handler):
             self.messages.append(message)
 
 
-def load_session(cfg: DataConfig, progress: LoadProgress | None = None):
+def load_session(cfg: DataConfig, progress: LoadProgress | None = None, force: bool = False):
     """Download (or read from cache) the requested session.
 
     When FastF1 cannot download a session it only logs the reason and leaves
@@ -328,10 +332,12 @@ def load_session(cfg: DataConfig, progress: LoadProgress | None = None):
     root = race_library.cache_root(cfg.cache_dir)
     # FastF1 refuses to use a cache directory that does not exist yet.
     root.mkdir(parents=True, exist_ok=True)
+    # `force` downloads everything again, over what is cached. Set every time,
+    # both ways, like offline mode below: FastF1 keeps it globally.
     if hasattr(fastf1.Cache, "configure"):  # FastF1 >= 3.9
-        fastf1.Cache.configure(cache_dir=str(root))
+        fastf1.Cache.configure(cache_dir=str(root), force_renew=force)
     else:  # deprecated since 3.9, warns on 3.10
-        fastf1.Cache.enable_cache(str(root))
+        fastf1.Cache.enable_cache(str(root), force_renew=force)
     # Set every time, both ways: the setting is global to FastF1.
     fastf1.Cache.offline_mode(cfg.offline_only)
     if not cfg.offline_only:
@@ -390,10 +396,10 @@ def resolve_event(schedule: pd.DataFrame, year: int, gp: str) -> int:
             return int(matches[0]["RoundNumber"])
         if len(matches) > 1:
             found = ", ".join(f"{r['EventName']} ({r['Location']})" for r in matches)
-            raise RuntimeError(f"'{gp}' matches several races of {year}: {found}. "
+            raise UnknownRace(f"'{gp}' matches several races of {year}: {found}. "
                                "Use the city or the event name instead.")
     season = ", ".join(f"{r['Location']}" for _, r in events.iterrows())
-    raise RuntimeError(f"There is no race called '{gp}' in {year}. That season's races: {season}")
+    raise UnknownRace(f"There is no race called '{gp}' in {year}. That season's races: {season}")
 
 
 def _load(fastf1, cfg: DataConfig, progress: LoadProgress | None):
@@ -457,16 +463,22 @@ def build_dataset(
 # --------------------------------------------------------------------------
 # Step 1: raw per-lap features, once per session (the race library)
 # --------------------------------------------------------------------------
-def race_laps(cfg: DataConfig, progress: LoadProgress | None = None) -> RaceLaps:
+def race_laps(
+    cfg: DataConfig, progress: LoadProgress | None = None, force: bool = False
+) -> RaceLaps:
     """The session's per-lap table: from the library, or downloaded and processed once.
 
     A library entry holds every driver and every set, so it serves any later
     choice of drivers, filters or references without touching FastF1: no
     download, no telemetry processing, no F1 TV account.
+
+    A session FastF1 only partly downloaded is completed: what is in its cache
+    is reused and only the missing feeds are fetched. `force` ignores both the
+    library and FastF1's cache and downloads the session again from scratch.
     """
     progress = progress or _SILENT
     root = race_library.cache_root(cfg.cache_dir)
-    path = race_library.find(root, cfg.year, cfg.gp, cfg.session)
+    path = None if force else race_library.find(root, cfg.year, cfg.gp, cfg.session)
     record = race_library.load(path) if path is not None else None
     if record is not None:
         progress.step("library", 1.0)
@@ -474,9 +486,17 @@ def race_laps(cfg: DataConfig, progress: LoadProgress | None = None) -> RaceLaps
               f"{path.relative_to(root)}, nothing downloaded")
         return record
     progress.step("download", 0.0)
-    record = extract_race_laps(cfg, load_session(cfg, progress), progress)
+    try:
+        record = extract_race_laps(cfg, load_session(cfg, progress, force), progress)
+    except (LoadCancelled, NotDownloaded, UnknownRace):
+        raise  # stopped, offline, or a misspelt name: nothing went wrong with the race
+    except Exception as exc:
+        race_library.record_failure(root, cfg.year, cfg.gp, cfg.session, str(exc))
+        raise
     progress.step("save", 0.97)
     saved = race_library.save(record, root)
+    race_library.clear_failure(root, cfg.year, cfg.gp, cfg.session,
+                               record.event_name, record.location)
     print(f"  [library] {cfg.year} {cfg.gp} {cfg.session}: saved to {saved.relative_to(root)}, "
           "later trainings reuse it")
     return record

@@ -27,6 +27,13 @@ def start(kind: str, settings: Settings) -> None:
     job.start()
 
 
+def start_fetch(targets: list[dict]) -> None:
+    """Download library sessions in the background (see Job._fetch)."""
+    job = Job("fetch", Settings(), targets=targets)
+    ss.job = job
+    job.start()
+
+
 def harvest() -> None:
     """Move the output of a finished job into the session."""
     job: Job | None = ss.job

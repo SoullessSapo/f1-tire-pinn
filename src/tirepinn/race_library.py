@@ -46,6 +46,19 @@ LAPS_VERSION = 1
 ENV_VAR = "TIREPINN_CACHE"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+# The FastF1 files one session needs, one per data feed. A folder missing any
+# of them is a download that was cut off (stopped, connection lost, no account).
+REQUIRED_FEEDS = (
+    "_extended_timing_data",  # lap times
+    "timing_app_data",        # tires of each stint
+    "car_data",               # car telemetry: speed
+    "position_data",          # GPS position
+    "track_status_data",      # flags (only green-flag laps are kept)
+    "weather_data",           # track temperature
+)
+# Below this share of clean laps with telemetry an entry is flagged as incomplete.
+MIN_TELEMETRY_COVERAGE = 0.8
+
 # FastF1 session names, as they appear in its cache folders, and our codes.
 SESSION_CODES = {
     "Practice_1": "FP1", "Practice_2": "FP2", "Practice_3": "FP3",
@@ -109,6 +122,7 @@ class RaceLaps:
             "raw_dir": self.raw_dir, "created": self.created, "total_laps": self.total_laps,
             "drivers": len(self.drivers),
             "laps": int(self.features["has_telemetry"].sum()) if len(self.features) else 0,
+            "clean_laps": len(self.features),
         }
 
 
@@ -220,9 +234,12 @@ def _size(path: Path) -> int:
 def entries(root: Path) -> list[dict]:
     """Every session on disk, processed or only downloaded, newest season first.
 
-    `status` is "ready" for a library entry (loads in seconds, offline) and
-    "raw" for a session FastF1 downloaded but this library has not processed
-    yet (loads without downloading, but processes its telemetry once).
+    `status` is "ready" for a library entry (loads in seconds, offline), "raw"
+    for a session FastF1 downloaded but this library has not processed yet
+    (loads without downloading, but processes its telemetry once), and
+    "incomplete" for a download that was cut off (`missing` lists the feeds),
+    and "failed" for a session whose last attempt failed with nothing on disk
+    (`error` says why; it is also set on other rows whose last attempt failed).
     """
     rows, raw_seen = [], set()
     for pkl, meta in _summaries(root):
@@ -231,7 +248,84 @@ def entries(root: Path) -> list[dict]:
         size = pkl.stat().st_size + (_size(root / raw) if raw and (root / raw).is_dir() else 0)
         rows.append({**meta, "status": "ready", "path": pkl, "size": size})
     rows += [r for r in raw_sessions(root) if r["raw_dir"] not in raw_seen]
+
+    # Attach remembered failures to their row; one with nothing on disk gets its own.
+    for fail in failures(root).values():
+        wanted = slug(fail["gp"])
+        match = next((r for r in rows if int(r["year"]) == fail["year"]
+                      and r["session"] == fail["session"]
+                      and wanted in {slug(r.get(k) or "") for k in ("gp", "event_name", "location")}),
+                     None)
+        if match is None:
+            rows.append({"year": fail["year"], "gp": fail["gp"], "session": fail["session"],
+                         "event_name": "", "location": "", "date": "", "laps": None,
+                         "drivers": None, "raw_dir": "", "status": "failed", "path": None,
+                         "size": 0, "error": fail["error"]})
+        elif match["status"] != "ready":
+            match["error"] = fail["error"]
     return sorted(rows, key=lambda r: (-int(r["year"]), r.get("date", ""), r["session"]))
+
+
+def has_problem(row: dict) -> bool:
+    """Incomplete, failed, or processed with too little telemetry: worth a redo."""
+    if row["status"] in ("incomplete", "failed") or row.get("error"):
+        return True
+    cov = coverage(row) if row["status"] == "ready" else None
+    return cov is not None and cov < MIN_TELEMETRY_COVERAGE
+
+
+# --------------------------------------------------------------------------
+# Sessions whose download or processing failed, remembered across runs
+# --------------------------------------------------------------------------
+def _failures_file(root: Path) -> Path:
+    return root / "laps" / "failures.json"
+
+
+def _failure_key(year: int, gp: str, session: str) -> str:
+    return f"{int(year)}|{slug(gp)}|{session.upper()}"
+
+
+def failures(root: Path) -> dict[str, dict]:
+    try:
+        return json.loads(_failures_file(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_failures(root: Path, data: dict) -> None:
+    path = _failures_file(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def record_failure(root: Path, year: int, gp: str, session: str, error: str) -> None:
+    """Remember that this session failed, and why, so it can be offered for a redo."""
+    data = failures(root)
+    data[_failure_key(year, gp, session)] = {
+        "year": int(year), "gp": gp, "session": session.upper(),
+        "error": str(error).splitlines()[0][:300] if error else "error",
+        "when": time.strftime("%Y-%m-%d %H:%M"),
+    }
+    _write_failures(root, data)
+
+
+def clear_failure(root: Path, year: int, gp: str, session: str, *names: str) -> None:
+    """Forget a failure once the session loaded, under any of its names."""
+    data = failures(root)
+    keys = {_failure_key(year, n, session) for n in (gp, *names) if n}
+    if keys & data.keys():
+        _write_failures(root, {k: v for k, v in data.items() if k not in keys})
+
+
+def missing_feeds(session_dir: Path) -> list[str]:
+    """The FastF1 feeds of a session folder that never arrived."""
+    return [f for f in REQUIRED_FEEDS if not (session_dir / f"{f}.ff1pkl").exists()]
+
+
+def coverage(meta: dict) -> float | None:
+    """Share of clean laps that have telemetry, if the entry records it."""
+    clean = meta.get("clean_laps")
+    return meta.get("laps", 0) / clean if clean else None
 
 
 def raw_sessions(root: Path) -> list[dict]:
@@ -248,12 +342,14 @@ def raw_sessions(root: Path) -> list[dict]:
                 code = SESSION_CODES.get(s_name)
                 if code is None:
                     continue
+                missing = missing_feeds(session_dir)
                 rows.append({
                     "year": int(year_dir.name), "gp": event.replace("_", " "),
                     "session": code, "event_name": event.replace("_", " "), "location": "",
                     "date": s_date or date, "laps": None, "drivers": None,
                     "raw_dir": f"{year_dir.name}/{event_dir.name}/{session_dir.name}",
-                    "status": "raw", "path": session_dir, "size": _size(session_dir),
+                    "status": "incomplete" if missing else "raw", "missing": missing,
+                    "path": session_dir, "size": _size(session_dir),
                 })
     return rows
 
@@ -312,7 +408,9 @@ def main() -> None:
         print("  empty: races are added the first time a training uses them")
         return
     for r in rows:
-        state = "ready" if r["status"] == "ready" else "raw (processed on first use)"
+        state = {"ready": "ready", "raw": "raw (processed on first use)",
+                 "incomplete": "INCOMPLETE, missing " + ", ".join(r.get("missing", [])),
+                 "failed": "FAILED: " + r.get("error", "")}[r["status"]]
         laps = f"{r['laps']} laps" if r.get("laps") is not None else ""
         print(f"  {r['year']}  {r['gp']:<26} {r['session']:<4} {laps:>10}  "
               f"{human_size(r['size']):>9}  {state}")
