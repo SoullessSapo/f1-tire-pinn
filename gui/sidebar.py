@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+import glossary
 import streamlit as st
 from job import Settings
 from session import ss
@@ -227,7 +228,10 @@ def render() -> Settings:
         ))
         s.free_params = tuple(adv.multiselect(
             "Parámetros físicos a estimar", LEARNABLE_PARAMS, default=list(REAL_DATA_FREE_PARAMS),
-            help="El resto se fija en los valores calibrados en el banco sintético.",
+            format_func=glossary.label,
+            help="El resto se fija en los valores calibrados en el banco sintético. Con datos "
+                 "reales solo k_w y κ son identificables.\n\n"
+                 + glossary.help_text(LEARNABLE_PARAMS),
         ))
     if s.source == "synthetic" or s.split_mode == "random":
         s.test_fraction = sb.slider("Fracción de stints de prueba", 0.1, 0.5, 0.25, 0.05)

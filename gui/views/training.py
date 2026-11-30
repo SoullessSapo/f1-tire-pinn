@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 
 import charts
+import glossary
 import numpy as np
 import streamlit as st
 from job import Job, Settings, loss_labels
@@ -86,6 +87,10 @@ def render(settings: Settings) -> None:
             truth = TRUTH if s.source == "synthetic" else None
             plot(st, charts.parameter_traces(job.param_trace[:n], job.free_params,
                                              truth, phases))
+            with st.expander("📖 ¿Qué significa cada parámetro?"):
+                st.markdown(glossary.EQUATIONS)
+                for name in job.free_params:
+                    st.markdown(f"**{glossary.label(name)}** — {glossary.detail(name)}")
         if job.lstm_loss:
             plot(st, charts.lstm_loss(list(job.lstm_loss)))
         with st.expander("Registro", expanded=job.error is not None):
