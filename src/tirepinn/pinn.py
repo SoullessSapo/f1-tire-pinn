@@ -172,9 +172,14 @@ class TangentFNN(dde.nn.FNN):
             return self._tangent[1]
         return None
 
+    def _has_dropout(self) -> bool:
+        # `dropout_rate` only exists from DeepXDE 1.15.1 (a list, or a number before).
+        rate = getattr(self, "dropout_rate", 0) or 0
+        return any(rate) if isinstance(rate, (list, tuple)) else rate > 0
+
     def forward(self, inputs):
-        usable = (self._act is not None and self._input_transform is None
-                  and torch.is_grad_enabled() and not any(self.dropout_rate))
+        usable = (self._act is not None and getattr(self, "_input_transform", None) is None
+                  and torch.is_grad_enabled() and not self._has_dropout())
         if not usable:
             self._tangent = None
             return super().forward(inputs)
