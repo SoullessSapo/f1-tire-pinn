@@ -185,6 +185,10 @@ class PINNConfig:
     free_params: tuple[str, ...] = LEARNABLE_PARAMS
     seed: int = 42
     float64: bool = False
+    # d/dtau carried through the network next to its forward pass, instead of
+    # two reverse-mode passes per step (see pinn.TangentFNN): same residual and
+    # gradients, about half the time per iteration. False = DeepXDE's jacobian.
+    fast_derivatives: bool = True
 
 
 @dataclass

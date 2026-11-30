@@ -117,6 +117,81 @@ def _from_raw(name: str, raw, cfg):
     return float(lo + (hi - lo) / (1.0 + np.exp(-raw)))
 
 
+# Each activation with its derivative, as DeepXDE defines the activation.
+def _tanh(z):
+    a = torch.tanh(z)
+    return a, 1.0 - a * a
+
+
+def _sin(z):
+    return torch.sin(z), torch.cos(z)
+
+
+def _silu(z):
+    s = torch.sigmoid(z)
+    return z * s, s * (1.0 + z * (1.0 - s))
+
+
+def _gelu(z):  # exact (erf) GELU, torch's default
+    cdf = 0.5 * (1.0 + torch.erf(z / np.sqrt(2.0)))
+    return z * cdf, cdf + z * torch.exp(-0.5 * z * z) / np.sqrt(2.0 * np.pi)
+
+
+_ACTIVATIONS = {"tanh": _tanh, "sin": _sin, "swish": _silu, "silu": _silu, "gelu": _gelu}
+
+
+class TangentFNN(dde.nn.FNN):
+    """A DeepXDE FNN that also returns d(output)/d(tau) from the same forward pass.
+
+    The residual of (E1)-(E2) needs d theta/d tau and d d/d tau at every
+    collocation point. DeepXDE gets them by reverse-mode autodiff: one backward
+    pass per output, each producing the derivative with respect to all six
+    inputs although only tau is used, and the loss then has to be
+    differentiated through both. Forward-mode in the tau direction gives both
+    derivatives at once, and for a fully connected network it is just the chain
+    rule layer by layer:
+
+        z = W h + b        dz = W dh        (dh = e_tau at the input)
+        h = f(z)           dh = f'(z) dz
+
+    one extra matrix product per layer, no autograd machinery. Same residual and
+    the same gradients up to rounding; about half the time per iteration.
+
+    `tangent_for(x)` returns the derivative of the last forward on exactly the
+    tensor `x`, or None (then the caller falls back to DeepXDE's jacobian).
+    """
+
+    def __init__(self, layer_sizes, activation: str, initializer: str, output_tangent):
+        super().__init__(layer_sizes, activation, initializer)
+        self._act = _ACTIVATIONS.get(activation)
+        self._output_tangent = output_tangent  # (x, raw, d raw) -> (y, dy)
+        self._tangent: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def tangent_for(self, x) -> torch.Tensor | None:
+        if self._tangent is not None and self._tangent[0] is x:
+            return self._tangent[1]
+        return None
+
+    def forward(self, inputs):
+        usable = (self._act is not None and self._input_transform is None
+                  and torch.is_grad_enabled() and not any(self.dropout_rate))
+        if not usable:
+            self._tangent = None
+            return super().forward(inputs)
+        h, dh = inputs, None
+        for linear in self.linears[:-1]:
+            z = linear(h)
+            dz = linear.weight[:, 0].expand_as(z) if dh is None else dh @ linear.weight.T
+            h, slope = self._act(z)
+            dh = slope * dz
+        last = self.linears[-1]
+        raw = last(h)
+        d_raw = last.weight[:, 0].expand_as(raw) if dh is None else dh @ last.weight.T
+        y, dy = self._output_tangent(inputs, raw, d_raw)
+        self._tangent = (inputs, dy)
+        return y
+
+
 def _split_context(x):
     """Context columns of the network input, as (q, lam, v, track_temp, compound)."""
     return tuple(x[:, i : i + 1] for i in range(1, INPUT_DIM))
@@ -213,9 +288,15 @@ class TirePINN:
         q, lam, v, track_temp, compound = _split_context(x)
         theta, d = _split_state(y)
 
-        # Derivatives of each output (i) with respect to tau (input column j=0).
-        dtheta_dtau = dde.grad.jacobian(y, x, i=0, j=0)
-        dd_dtau = dde.grad.jacobian(y, x, i=1, j=0)
+        # Derivatives of each output with respect to tau (input column 0): from
+        # the network's own forward pass when it carried them (TangentFNN),
+        # otherwise by DeepXDE's reverse-mode jacobian.
+        tangent = self.net.tangent_for(x) if isinstance(self.net, TangentFNN) else None
+        if tangent is not None:
+            dtheta_dtau, dd_dtau = tangent[:, 0:1], tangent[:, 1:2]
+        else:
+            dtheta_dtau = dde.grad.jacobian(y, x, i=0, j=0)
+            dd_dtau = dde.grad.jacobian(y, x, i=1, j=0)
 
         r_theta = dtheta_dtau - theta_rhs(theta, d, q, v, p)
         r_wear = dd_dtau - wear_rate(theta, d, lam, track_temp, compound, p, phys.exp_clamp)
@@ -240,6 +321,17 @@ class TirePINN:
         theta = self.cfg.physics.theta_init + tau * raw_theta
         d = tau * F.softplus(raw_d)
         return torch.cat([theta, d], dim=1)
+
+    def _output_transform_tangent(self, x, raw, d_raw):
+        """`_output_transform` and its derivative along tau, by the product rule."""
+        tau = x[:, 0:1]
+        raw_theta, raw_d = _split_state(raw)
+        d_theta_raw, d_d_raw = _split_state(d_raw)
+        soft = F.softplus(raw_d)
+        y = torch.cat([self.cfg.physics.theta_init + tau * raw_theta, tau * soft], dim=1)
+        dy = torch.cat([raw_theta + tau * d_theta_raw,
+                        soft + tau * torch.sigmoid(raw_d) * d_d_raw], dim=1)
+        return y, dy
 
     # ------------------------------------------------------------------
     # Construction
@@ -299,7 +391,13 @@ class TirePINN:
 
     def _make_network(self, hidden, activation: str) -> dde.nn.FNN:
         """Fully connected network with the hard initial conditions attached."""
-        net = dde.nn.FNN([INPUT_DIM, *hidden, OUTPUT_DIM], activation, self.cfg.pinn.initializer)
+        sizes = [INPUT_DIM, *hidden, OUTPUT_DIM]
+        if self.cfg.pinn.fast_derivatives and activation in _ACTIVATIONS:
+            net = TangentFNN(sizes, activation, self.cfg.pinn.initializer,
+                             self._output_transform_tangent)
+        else:
+            net = dde.nn.FNN(sizes, activation, self.cfg.pinn.initializer)
+        # Still set: it is what TangentFNN falls back to, and what inference uses.
         net.apply_output_transform(self._output_transform)
         return net
 
