@@ -228,8 +228,13 @@ def status_bar() -> None:
             if failed and not job.error:
                 st.warning(f"No se pudo cargar: {', '.join(failed)}. Se continuó con las demás; "
                            "el motivo está en la tabla de abajo. Al volver a cargar se reintentan.")
+            repeated = [f"{r['Carrera']} ({r['Estado'].split('que ', 1)[-1]})" for r in job.races
+                        if r["Estado"].startswith("⏭ repetida")]
+            if repeated and not job.error:
+                st.info("Elegiste la misma carrera con dos nombres; se cargó una sola vez: "
+                        + ", ".join(repeated) + ".")
             skipped = [f"{r['Carrera']} {r['Sesión']}" for r in job.races
-                       if r["Estado"].startswith("⏭")]
+                       if r["Estado"].startswith("⏭ no está")]
             if skipped and not job.error:
                 st.info(f"Omitidas por no estar descargadas (o haber quedado incompletas): "
                         f"{', '.join(skipped)}. Para usarlas, "

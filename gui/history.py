@@ -41,7 +41,9 @@ def run_folder(base: str | Path, settings) -> Path:
     if settings.source == "synthetic":
         what = f"sintetico-{settings.n_stints}"
     else:
-        what = "-".join(g[:3] for g in settings.gps) or "fastf1"
+        gps = settings.gps
+        what = ("-".join(g[:3] for g in gps) if len(gps) <= 6
+                else f"{len(gps)}carreras") or "fastf1"
         what += "-practicas" if settings.practice_to_race else f"-{settings.session}"
         if settings.race_held_out:
             what += f"-sin-{settings.test_gp[:3]}"

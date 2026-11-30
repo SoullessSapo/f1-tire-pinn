@@ -39,7 +39,7 @@ import pandas as pd
 
 from . import race_library
 from .config import COMPOUND_INDEX, DataConfig, PhysicsConfig
-from .dataset import Stint, StintDataset
+from .dataset import Stint, StintDataset, race_codes
 from .race_library import RaceLaps
 
 _G = 9.80665
@@ -99,6 +99,9 @@ class LoadProgress:
 
     def race_skipped(self, gp: str, session: str, reason: str) -> None:
         """Not on disk while only downloaded races may be used."""
+
+    def race_duplicate(self, gp: str, session: str, same_as: str) -> None:
+        """`gp` names the same event as `same_as`, already in the list: not loaded twice."""
 
 
 _SILENT = LoadProgress()
@@ -1043,6 +1046,68 @@ def _dataset_cache_path(cfg: DataConfig, gps: Sequence[str]) -> Path:
     )
 
 
+_SCHEDULES: dict[tuple, object] = {}
+
+
+def _schedule(cfg: DataConfig):
+    """FastF1's calendar of the season (from its cache when possible), or None."""
+    key = (cfg.year, cfg.cache_dir, cfg.offline_only)
+    if key not in _SCHEDULES:
+        try:
+            fastf1 = _require_fastf1()
+            root = race_library.cache_root(cfg.cache_dir)
+            root.mkdir(parents=True, exist_ok=True)
+            if hasattr(fastf1.Cache, "configure"):
+                fastf1.Cache.configure(cache_dir=str(root))
+            else:
+                fastf1.Cache.enable_cache(str(root))
+            fastf1.Cache.offline_mode(cfg.offline_only)
+            try:
+                _SCHEDULES[key] = fastf1.get_event_schedule(cfg.year, include_testing=False)
+            finally:
+                fastf1.Cache.offline_mode(False)
+        except Exception:
+            return None  # not cached and offline, or no connection: no deduplication
+    return _SCHEDULES[key]
+
+
+def _event_of(cfg: DataConfig, gp: str) -> str:
+    """The event a race name stands for ("Monza" and "Italian Grand Prix" alike)."""
+    root = race_library.cache_root(cfg.cache_dir)
+    wanted = race_library.slug(gp)
+    for _, meta in race_library._summaries(root, cfg.year):
+        names = {race_library.slug(meta.get(k) or "") for k in ("gp", "event_name", "location")}
+        if wanted in names and meta.get("event_name"):
+            return race_library.slug(meta["event_name"])
+    schedule = _schedule(cfg)
+    if schedule is not None:
+        try:
+            rnd = resolve_event(schedule, cfg.year, gp)
+            return race_library.slug(schedule[schedule["RoundNumber"] == rnd].iloc[0]["EventName"])
+        except Exception:
+            pass
+    return wanted
+
+
+def dedupe_races(cfg: DataConfig, gps: Sequence[str]) -> tuple[list[str], dict[str, str]]:
+    """The list without names for an event already in it, and which were dropped.
+
+    "Bahrain" and "Bahrain Grand Prix", or "Spain" and "Madrid" in 2026, are one
+    race: loaded twice it would count double in training and, in held-out mode,
+    sit on both sides of the split. The first name in the list is kept.
+    """
+    kept: dict[str, str] = {}  # event -> first name
+    unique, aliases = [], {}
+    for gp in dict.fromkeys(gps):
+        event = _event_of(cfg, gp)
+        if event in kept:
+            aliases[gp] = kept[event]
+        else:
+            kept[event] = gp
+            unique.append(gp)
+    return unique, aliases
+
+
 def build_one(
     cfg: DataConfig, phys: PhysicsConfig, progress: LoadProgress | None = None
 ) -> StintDataset:
@@ -1092,17 +1157,25 @@ def build_multi_dataset(
     it race by race.
     """
     progress = progress or _SILENT
-    cache_path = _dataset_cache_path(cfg, gps)
+    codes = race_codes(gps)
+    unique, aliases = dedupe_races(cfg, gps)
+    for i, (gp, same_as) in enumerate(aliases.items(), 1):
+        print(f"  {gp}: same race as {same_as}, not loaded twice")
+        progress.race_start(gp, cfg.session, i, len(gps))
+        progress.race_duplicate(gp, cfg.session, same_as)
+    cache_path = _dataset_cache_path(cfg, unique)
     if use_cache and cache_path.exists():
         data = _read_pickle(cache_path)
         print(f"  [cache] {len(data)} stints read from {cache_path.name}")
-        for i, gp in enumerate(gps, 1):
-            prefix = f"{gp[:3].upper()}-"
-            progress.race_start(gp, cfg.session, i, len(gps))
+        for i, gp in enumerate(unique, 1):
+            prefix = f"{codes[gp]}-"
+            progress.race_start(gp, cfg.session, i, len(unique))
             progress.race_done(gp, cfg.session,
                                sum(s.stint_id.startswith(prefix) for s in data.stints),
                                "library", 0.0)
+        data.meta.update(codes=codes, aliases=aliases)
         return data
+    gps = unique
 
     all_stints: list[Stint] = []
     sources, failures = [], []
@@ -1143,7 +1216,7 @@ def build_multi_dataset(
         # Prefix the race so stint ids stay unique across the season. A
         # one-race list shares its cache file with that race's own entry, which
         # then holds ids already prefixed: never prefix twice.
-        prefix = f"{gp[:3].upper()}-"
+        prefix = f"{codes[gp]}-"
         for stint in part.stints:
             if not stint.stint_id.startswith(prefix):
                 stint.stint_id = prefix + stint.stint_id
@@ -1156,7 +1229,7 @@ def build_multi_dataset(
     data = StintDataset(
         stints=all_stints,
         source=" + ".join(sources),
-        meta={"races": list(gps), "failures": failures},
+        meta={"races": list(gps), "failures": failures, "codes": codes, "aliases": aliases},
     )
     # A race that failed (no connection, no F1 TV account...) must be retried
     # next time, not frozen out by a combined entry that lacks it.

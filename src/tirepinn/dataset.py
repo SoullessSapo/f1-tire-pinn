@@ -174,7 +174,7 @@ def aggregate_context_by_race(
     deviation does correlate with degradation (r = -0.203, significant), so
     averaging it would throw away real signal.
     """
-    race_of = key or (lambda s: s.stint_id[:3])
+    race_of = key or stint_race
     columns = [CONTEXT_NAMES.index(f) for f in fields]
 
     races: dict[str, list[Stint]] = defaultdict(list)
@@ -188,6 +188,55 @@ def aggregate_context_by_race(
 
     meta = dict(data.meta, context_aggregated=list(fields))
     return StintDataset(data.stints, data.source, meta)
+
+
+def race_codes(gps) -> dict[str, str]:
+    """A short code per race, unique within the list, for the stint ids.
+
+    Multi-race stint ids are `<code>-<driver>-S<n>`. The code is the first three
+    letters (MON, HUN...), as before, whenever those are unique; races that share
+    them get more letters until they differ (AUSTRA, AUSTRI, AUSTIN for
+    Australia, Austria, Austin), so no two races can ever merge. The codes
+    depend only on the list, so the same list always gives the same codes.
+    """
+    import re
+    import unicodedata
+    from collections import defaultdict
+
+    def letters(gp: str) -> str:
+        plain = unicodedata.normalize("NFKD", str(gp)).encode("ascii", "ignore").decode()
+        plain = re.sub(r"grand\s*prix", "", plain, flags=re.IGNORECASE)
+        return re.sub(r"[^A-Za-z0-9]", "", plain).upper() or "RACE"
+
+    names = list(dict.fromkeys(gps))
+    full = {gp: letters(gp) for gp in names}
+    codes = {gp: full[gp][:3] for gp in names}
+    for _ in range(40):
+        groups: dict[str, list[str]] = defaultdict(list)
+        for gp in names:
+            groups[codes[gp]].append(gp)
+        clashes = [g for g in groups.values() if len(g) > 1]
+        if not clashes:
+            break
+        for group in clashes:
+            if len({full[gp] for gp in group}) == 1:  # same letters ("Bahrain" twice): number
+                for k, gp in enumerate(group[1:], 2):
+                    codes[gp] = f"{codes[gp]}{k}"
+                continue
+            n = len(codes[group[0]]) + 1  # one more letter for those that have it
+            for gp in group:
+                if len(full[gp]) >= n:
+                    codes[gp] = full[gp][:n]
+    return codes
+
+
+def stint_race(stint) -> str:
+    """The race code of a stint id, or "" for a single-race set (ids carry no race).
+
+    Ids: VER-S1 (one race), MON-VER-S1 (several), MON-FP2-VER-S1 (practice).
+    """
+    parts = stint.stint_id.split("-")
+    return parts[0] if len(parts) >= 3 else ""
 
 
 def input_bounds(

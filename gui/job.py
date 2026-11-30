@@ -26,7 +26,7 @@ import torch
 from tirepinn.baselines import LinearDegBaseline, LSTMBaseline
 from tirepinn.config import REAL_DATA_FREE_PARAMS, Config
 from tirepinn.data_fastf1 import LoadCancelled, LoadProgress
-from tirepinn.dataset import StintDataset, aggregate_context_by_race
+from tirepinn.dataset import StintDataset, aggregate_context_by_race, race_codes
 from tirepinn.evaluate import evaluate, format_report, parameter_recovery
 from tirepinn.physics import GROUND_TRUTH
 from tirepinn.pinn import TirePINN, dde  # pinn selects the backend before importing deepxde
@@ -300,6 +300,10 @@ class _DataProgress(LoadProgress):
         state = "📚 de la biblioteca" if origin == "library" else "✅ descargada y guardada"
         self._finish(state, n_stints, seconds)
         self.job.log(f"{state}: {gp} {session} · {n_stints} stints · {seconds:.0f} s")
+
+    def race_duplicate(self, gp, session, same_as):
+        self._finish(f"⏭ repetida: es la misma carrera que {same_as}", None, 0.0)
+        self.job.log(f"⏭ {gp} {session}: es la misma carrera que {same_as}, no se carga dos veces")
 
     def race_skipped(self, gp, session, reason):
         self._finish("⏭ no está descargada (o quedó incompleta): se omite", None, 0.0)
@@ -618,16 +622,16 @@ class Job(threading.Thread):
 def split_by_race(data: StintDataset, gps, test_gp: str) -> tuple[StintDataset, StintDataset]:
     """Every stint of `test_gp` to the test set, the other races to training.
 
-    Multi-race stint ids start with the first three letters of their race
-    (see data_fastf1.build_multi_dataset), which is what tells the races apart.
+    Multi-race stint ids start with their race's code (see dataset.race_codes),
+    which is what tells the races apart. A test race given under a second name
+    of a race already in the list ("Bahrain Grand Prix" for "Bahrain") counts as
+    that race.
     """
     if len(gps) < 2 or test_gp not in gps:
         raise RuntimeError("Para dejar una carrera fuera elige al menos dos carreras y cuál predecir.")
-    prefixes = [f"{gp[:3].upper()}-" for gp in gps]
-    if len(set(prefixes)) < len(prefixes):
-        raise RuntimeError("Dos de las carreras elegidas empiezan por las mismas tres letras "
-                           f"({', '.join(gps)}): no se pueden separar. Quita una de ellas.")
-    prefix = f"{test_gp[:3].upper()}-"
+    codes = data.meta.get("codes") or race_codes(gps)
+    test_gp = data.meta.get("aliases", {}).get(test_gp, test_gp)
+    prefix = f"{codes[test_gp]}-"
     test = [x for x in data.stints if x.stint_id.startswith(prefix)]
     train = [x for x in data.stints if not x.stint_id.startswith(prefix)]
     if not test:
